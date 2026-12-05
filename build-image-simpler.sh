@@ -16,8 +16,8 @@ and at least 15 GB of free Docker storage plus 10 GB of free host storage.
 Docker must support privileged Linux containers and loop-device mounts.
 
 Environment variables:
-  WS_IMAGE_SETTINGS    Optional base settings file (default: ~/ws-settings.ini,
-                       or the repository example if that file is absent).
+  WS_IMAGE_SETTINGS    Optional base settings file
+                       (default: ws-settings.ini.example).
   WS_IMAGE_WALLPAPER   Wallpaper file (default: image/wallpaper.svg).
   WS_IMAGE_REPOSITORY  Public HTTPS Git URL
                        (default: https://github.com/moormanm/weather-station.git).
@@ -67,22 +67,18 @@ done
 if docker info --format '{{json .SecurityOptions}}' | grep -q rootless; then
     fail "This build needs rootful Docker with privileged containers."
 fi
-SETTINGS="${WS_IMAGE_SETTINGS:-$HOME/ws-settings.ini}"
-SETTINGS_IS_EXAMPLE=0
+SETTINGS="${WS_IMAGE_SETTINGS:-$ROOT/ws-settings.ini.example}"
 WALLPAPER="${WS_IMAGE_WALLPAPER:-$ROOT/image/wallpaper.svg}"
 REPOSITORY="${WS_IMAGE_REPOSITORY:-https://github.com/moormanm/weather-station.git}"
 REF="${WS_IMAGE_REF:-main}"
 if [ -n "${WS_IMAGE_SETTINGS:-}" ]; then
     [ -f "$SETTINGS" ] || fail "Settings file not found: $SETTINGS"
-elif [ ! -f "$SETTINGS" ]; then
-    SETTINGS="$ROOT/ws-settings.ini.example"
-    SETTINGS_IS_EXAMPLE=1
 fi
 [ -f "$WALLPAPER" ] || fail "Wallpaper file not found: $WALLPAPER"
 [[ "$REPOSITORY" == https://* ]] && [[ "$REPOSITORY" != *"@"* ]] ||
     fail "Use a public HTTPS Git URL without credentials."
 
-if [ "$SETTINGS_IS_EXAMPLE" = 0 ]; then
+if [ -n "${WS_IMAGE_SETTINGS:-}" ]; then
     python3 "$ROOT/image/validate-settings.py" "$SETTINGS"
 fi
 

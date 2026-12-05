@@ -4,6 +4,7 @@ import math
 import os
 import pathlib
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -603,6 +604,65 @@ class ImageLocationConfigTests(unittest.TestCase):
             config = ConfigParser()
             config.read(settings)
             self.assertEqual(config.getfloat("LOCATION", "LONGITUDE"), -122.3)
+
+class ImageBuilderTests(unittest.TestCase):
+    def test_settings_are_optional_and_explicit_overrides_are_validated(self):
+        root = pathlib.Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory)
+            project = base / "project"
+            project.mkdir()
+            for name in ("build-image-simpler.sh", "ws-settings.ini.example"):
+                shutil.copy(root / name, project / name)
+            shutil.copytree(root / "image", project / "image")
+            (project / "image" / "check-image.py").write_text("pass\n")
+            commands = base / "commands"
+            commands.mkdir()
+            for name, body in {
+                "docker": 'if [ "$1" = info ]; then case "$*" in *OSType*) echo linux ;; *) echo "[]" ;; esac; fi',
+                "curl": 'for arg in "$@"; do output="$arg"; done\n: > "$output"',
+                "git": 'if [ "$1" = clone ]; then for arg in "$@"; do dest="$arg"; done\n'
+                       'mkdir -p "$dest"; : > "$dest/weather_station.py"; else echo revision; fi',
+            }.items():
+                command = commands / name
+                command.write_text(f"#!/bin/sh\n{body}\n")
+                command.chmod(0o755)
+            home = base / "home"
+            home.mkdir()
+            env = dict(os.environ, HOME=str(home), PATH=f"{commands}:{os.environ['PATH']}")
+            env.pop("WS_IMAGE_SETTINGS", None)
+            env.pop("WS_IMAGE_WALLPAPER", None)
+            env.pop("WS_IMAGE_REPOSITORY", None)
+            env.pop("WS_IMAGE_REF", None)
+            example = (project / "ws-settings.ini.example").read_text()
+
+            def build():
+                return subprocess.run(
+                    ["bash", str(project / "build-image-simpler.sh")],
+                    env=env, text=True, capture_output=True, timeout=30,
+                )
+
+            for home_settings in (None, "invalid settings"):
+                if home_settings:
+                    (home / "ws-settings.ini").write_text(home_settings)
+                result = build()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                staged = sorted((project / ".image-build").glob("base-*/files/ws-settings.ini"))
+                self.assertTrue(staged)
+                self.assertTrue(all(path.read_text() == example for path in staged))
+
+            override = base / "override.ini"
+            override.write_text("[LOCATION]\nNAME=Test\nLATITUDE=39\nLONGITUDE=-77\n")
+            env["WS_IMAGE_SETTINGS"] = str(override)
+            result = build()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            staged = list((project / ".image-build").glob("base-*/files/ws-settings.ini"))
+            self.assertEqual(sum(path.read_text() == override.read_text() for path in staged), 1)
+
+            override.write_text("invalid settings")
+            result = build()
+            self.assertNotEqual(result.returncode, 0)
+
 
 class ImageSetupTests(unittest.TestCase):
     def test_first_boot_session_focuses_setup_before_starting_desktop(self):
