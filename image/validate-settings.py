@@ -14,7 +14,8 @@ try:
         raise ValueError("LOCATION NAME must not be empty.")
     if config.has_section("FEATURES"):
         for key in config["FEATURES"]:
-            config.getboolean("FEATURES", key)
+            if key.lower() != "local_sensor":
+                config.getboolean("FEATURES", key)
     if config.getint("GENERAL", "SELF_UPDATE_INTERVAL_S", fallback=21600) <= 0:
         raise ValueError("SELF_UPDATE_INTERVAL_S must be greater than zero.")
 except (Error, ValueError, OSError) as error:

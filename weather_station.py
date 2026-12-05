@@ -19,6 +19,8 @@ import random
 import re
 import io
 import copy
+import sqlite3
+from contextlib import closing
 from datetime import datetime
 
 
@@ -85,6 +87,7 @@ MAP_LAT = config.getfloat("LOCATION", "MAP_LAT", fallback=LATITUDE)
 MAP_LONG = config.getfloat("LOCATION", "MAP_LONG", fallback=LONGITUDE)
 
 LOCATION_NAME = config.get("LOCATION", "NAME")
+SENSOR_URL = config.get("FEATURES", "LOCAL_SENSOR", fallback="").strip()
 
 FEATURES = {
     "OSV_COUNT":       config.getboolean("FEATURES", "OSV_COUNT",       fallback=False),
@@ -99,9 +102,14 @@ FEATURES = {
     "ALT_PREDICTIONS": config.getboolean("FEATURES", "ALT_PREDICTIONS", fallback=False),
     "SUNTIME":         config.getboolean("FEATURES", "SUNTIME",         fallback=True),
     "POTOMAC":         config.getboolean("FEATURES", "POTOMAC",         fallback=False),
+    "LOCAL_SENSOR":    bool(SENSOR_URL),
 }
 
 SCREEN_W, SCREEN_H = 1920, 1080  # Logical layout size, not the display resolution.
+
+SENSOR_HISTORY_PATH = Path("~/.cache/weather_station_sensor.sqlite3").expanduser()
+SENSOR_HISTORY_SECONDS = 24 * 3600
+SENSOR_STALE_SECONDS = 180
 
 MAP_ZOOM = 7  # zoom level for both basemap and radar tiles (RainViewer max = 7)
 SELF_UPDATE_INTERVAL_S = config.getint("GENERAL", "SELF_UPDATE_INTERVAL_S", fallback=6 * 3600)
@@ -674,12 +682,78 @@ class AppState:
         self.potomac_temp     = []   # list of (epoch_float, celsius_float)
         self.last_potomac_upd = 0
         self._potomac_running = False
+        self.sensor_reading = None
+        self.sensor_history = []
+        self.last_sensor_upd = 0
+        self._sensor_running = False
         self.lock = threading.Lock()
         self._weather_running = False
         self._map_running = False
         self.runtime_error_source = None
         self.runtime_error_message = None
         self.runtime_error_at = 0
+        if FEATURES["LOCAL_SENSOR"]:
+            self.sensor_history = self._load_sensor_history()
+
+    def _sensor_db(self):
+        SENSOR_HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(str(SENSOR_HISTORY_PATH), timeout=5)
+        db.execute("CREATE TABLE IF NOT EXISTS readings "
+                   "(url TEXT, timestamp REAL, temperature REAL, humidity REAL)")
+        return db
+
+    def _load_sensor_history(self):
+        try:
+            with closing(self._sensor_db()) as db, db:
+                return db.execute(
+                    "SELECT timestamp, temperature, humidity FROM readings "
+                    "WHERE url = ? AND timestamp BETWEEN ? AND ? ORDER BY timestamp",
+                    (SENSOR_URL, time.time() - SENSOR_HISTORY_SECONDS, time.time()),
+                ).fetchall()
+        except (OSError, sqlite3.Error) as error:
+            print(f"Sensor history unavailable: {error}")
+            return []
+
+    def update_sensor(self):
+        if self._sensor_running:
+            return
+        self._sensor_running = True
+        try:
+            if not SENSOR_URL:
+                raise ValueError("Set LOCAL_SENSOR in [FEATURES]")
+            with urllib.request.urlopen(SENSOR_URL, timeout=5) as response:
+                data = json.loads(response.read(4097))
+            temp = data["temperature_f"]
+            humidity = data["humidity_percent"]
+            if (isinstance(temp, bool) or isinstance(humidity, bool)
+                    or not isinstance(temp, (int, float))
+                    or not isinstance(humidity, (int, float))
+                    or not math.isfinite(temp) or not math.isfinite(humidity)
+                    or not -459.67 <= temp <= 1000
+                    or not 0 <= humidity <= 100):
+                raise ValueError("Invalid sensor reading")
+            now = time.time()
+            reading = (now, float(temp), float(humidity))
+            with self.lock:
+                self.sensor_reading = reading
+                self.sensor_history = [r for r in self.sensor_history
+                                       if now - SENSOR_HISTORY_SECONDS <= r[0] <= now]
+                self.sensor_history.append(reading)
+                self.screen_dirty = True
+            try:
+                with closing(self._sensor_db()) as db, db:
+                    db.execute("DELETE FROM readings WHERE timestamp < ?",
+                               (now - SENSOR_HISTORY_SECONDS,))
+                    db.execute("INSERT INTO readings VALUES (?, ?, ?, ?)", (SENSOR_URL, *reading))
+            except (OSError, sqlite3.Error) as error:
+                print(f"Sensor history unavailable: {error}")
+        except (OSError, ValueError, KeyError, TypeError, OverflowError) as error:
+            print(f"Sensor unavailable: {error}")
+            with self.lock:
+                self.sensor_reading = None
+                self.screen_dirty = True
+        finally:
+            self._sensor_running = False
 
     def set_runtime_error(self, source, message):
         msg = str(message).strip() or "Unknown error"
@@ -1579,6 +1653,7 @@ _COL_CATALOG = [
     ("HOURLY_FORECAST", 150,  True),
     ("HOURLY_PRECIP",   150,  True),
     ("POTOMAC",         120,  True),
+    ("LOCAL_SENSOR",    120,  True),
 ]
 
 
@@ -1609,6 +1684,13 @@ def _left_column_layout():
     heights     = [mn for _, mn, _ in active]
     grow_idxs   = [i for i, (_, _, grow) in enumerate(active) if grow]
 
+    if FEATURES.get("LOCAL_SENSOR") and sum_min > available and grow_idxs:
+        excess = sum_min - available
+        for i in grow_idxs:
+            reduction = min(excess, math.ceil(excess / (len(grow_idxs) - grow_idxs.index(i))))
+            heights[i] -= reduction
+            excess -= reduction
+
     if grow_idxs and grow_budget > 0:
         share     = grow_budget // len(grow_idxs)
         remainder = grow_budget - share * len(grow_idxs)
@@ -1616,6 +1698,14 @@ def _left_column_layout():
             heights[i] = min(heights[i] + share, _COL_MAX_H)
         fi = grow_idxs[0]
         heights[fi] = min(heights[fi] + remainder, _COL_MAX_H)
+
+    keys = [key for key, _, _ in active]
+    if "HOURLY_PRECIP" in keys and "LOCAL_SENSOR" in keys:
+        rain_idx, sensor_idx = keys.index("HOURLY_PRECIP"), keys.index("LOCAL_SENSOR")
+        transfer = min(60, max(0, heights[rain_idx] - 120),
+                       max(0, _COL_MAX_H - heights[sensor_idx]))
+        heights[rain_idx] -= transfer
+        heights[sensor_idx] += transfer
 
     # Recompute the actual gap from the final heights so any unclaimed space
     # (e.g. charts hitting _COL_MAX_H) is still distributed evenly
@@ -1628,6 +1718,57 @@ def _left_column_layout():
         result.append((key, y, h))
         y += h + actual_gap
     return result
+
+
+def draw_sensor_widget(screen, state, fonts, x, y, w=440, h=120):
+    panel_y = y + 24
+    panel_h = h - 24
+    _Draw.rect(screen, PANEL, (x, panel_y, w, panel_h), border_radius=10)
+    draw_text(screen, "Last 24 Hours Temp", fonts["tiny"], TEXT_DIM, x, y + 4)
+    now = time.time()
+    readings = [r for r in state.sensor_history if now - SENSOR_HISTORY_SECONDS <= r[0] <= now]
+    if not readings:
+        draw_text(screen, "No sensor data", fonts["small"], TEXT_DIM,
+                  x + w // 2, panel_y + panel_h // 2, anchor="center")
+        return
+    chart_x, chart_y = x + 12, panel_y + 8
+    chart_w, chart_h = w - 24, panel_h - 34
+    hours = min(24, max(1, math.ceil((now - min(r[0] for r in readings)) / 3600)))
+    span = hours * 3600
+    low = min(0, math.floor(min(r[1] for r in readings)))
+    high = max(110, math.ceil(max(r[1] for r in readings)))
+    points = [
+        (chart_x + int((t - (now - span)) / span * chart_w),
+         chart_y + chart_h - int((temp - low) / (high - low) * chart_h))
+        for t, temp, _ in readings
+    ]
+    for i, point in enumerate(points):
+        if i and readings[i][0] - readings[i - 1][0] <= SENSOR_STALE_SECONDS:
+            _Draw.line(screen, ACCENT, points[i - 1], point, 2)
+        else:
+            _Draw.circle(screen, ACCENT, point, 2)
+    first_minute = math.ceil((now - span) / 60) * 60
+    for minute in range(first_minute, int(now) + 1, 60):
+        if datetime.fromtimestamp(minute).minute != 0:
+            continue
+        reading = min(readings, key=lambda r: abs(r[0] - minute))
+        if abs(reading[0] - minute) > 90:
+            continue
+        px = chart_x + int((minute - (now - span)) / span * chart_w)
+        py = chart_y + chart_h - int((reading[1] - low) / (high - low) * chart_h)
+        offset = 13 * (1 + datetime.fromtimestamp(minute).hour % 2)
+        label_y = py - offset
+        if label_y < chart_y:
+            label_y = py + 3 + offset - 13
+        label_y = min(label_y, chart_y + chart_h - 12)
+        draw_text(screen, f"{round(reading[1])}°", fonts.get("sensor", fonts["tiny"]),
+                  ACCENT, px, label_y, anchor="midtop")
+    draw_text(screen, f"{high}°", fonts["tiny"], TEXT_DIM, chart_x, chart_y)
+    draw_text(screen, f"{low}°", fonts["tiny"], TEXT_DIM,
+              chart_x, chart_y + chart_h, anchor="bottomleft")
+    draw_text(screen, f"{hours}h ago", fonts["tiny"], TEXT_DIM, chart_x, panel_y + panel_h - 20)
+    draw_text(screen, "Now", fonts["tiny"], TEXT_DIM, chart_x + chart_w,
+              panel_y + panel_h - 20, anchor="topright")
 
 
 def draw_suntime(screen, state, fonts, x, y):
@@ -2033,12 +2174,20 @@ def draw_screen(screen, state, fonts, tick):
         )
 
         # Current temp + icon
-        if has_current:
-            temp_str = f"{round(cur['temperature_2m'])}°"
+        sensor_enabled = FEATURES["LOCAL_SENSOR"]
+        sensor = state.sensor_reading
+        sensor_live = bool(sensor and 0 <= time.time() - sensor[0] <= SENSOR_STALE_SECONDS)
+        if sensor_enabled or has_current:
+            temp_str = (f"{round(sensor[1])}°" if sensor_live else "--°") if sensor_enabled else f"{round(cur['temperature_2m'])}°"
             temp_surf = fonts["huge"].render(temp_str, True, TEXT_BRIGHT)
             screen.blit(temp_surf, (60, 100))
-            icon_x = 60 + temp_surf.get_width() + 18 + 65
-            draw_weather_icon(screen, cur["weather_code"], icon_x, 100 + temp_surf.get_height() // 2, 130, GOLD)
+            if has_current:
+                icon_x = 60 + temp_surf.get_width() + 18 + 65
+                draw_weather_icon(screen, cur["weather_code"], icon_x, 100 + temp_surf.get_height() // 2, 130, GOLD)
+            if sensor_enabled:
+                label = f"Live  |  Humidity {round(sensor[2])}%" if sensor_live else "Sensor unavailable"
+                draw_text(screen, label, fonts["tiny"], TEXT_DIM,
+                          min(60 + temp_surf.get_width() + 18, 300), 275)
         else:
             bootstrap_loading = (not weather_loaded_once) and (time.time() - started_at < 90)
             if bootstrap_loading:
@@ -2105,6 +2254,8 @@ def draw_screen(screen, state, fonts, tick):
                 draw_hourly_precip_widget(screen, state, fonts, _COL_WIDGET_X, _wy, w=_COL_W, h=_wh)
             elif _wkey == "POTOMAC":
                 draw_potomac_widget(screen, state, fonts, _COL_WIDGET_X, _wy, w=_COL_W, h=_wh)
+            elif _wkey == "LOCAL_SENSOR":
+                draw_sensor_widget(screen, state, fonts, _COL_WIDGET_X, _wy, w=_COL_W, h=_wh)
 
         show_banner = True
         if runtime_error_source == "WEATHER" and (not weather_loaded_once) and (time.time() - started_at < 90):
@@ -2214,6 +2365,7 @@ def main():
         "medium": _RenderFont(regular_font_path, 40, screen.scale),
         "small":  _RenderFont(regular_font_path, 30, screen.scale),
         "tiny":   _RenderFont(regular_font_path, 20, screen.scale),
+        "sensor": _RenderFont(regular_font_path, 12, screen.scale),
     }
 
     state = AppState()
@@ -2236,6 +2388,9 @@ def main():
 
     _spawn("WEATHER", state.update_weather, clear_on_success=False)
     _spawn("QUOTES", state.update_quotes)
+    if FEATURES["LOCAL_SENSOR"]:
+        state.last_sensor_upd = time.time()
+        _spawn("SENSOR", state.update_sensor)
     state.last_weather_upd = time.time()
     state.last_map_upd = time.time()
 
@@ -2274,6 +2429,9 @@ def main():
         if now - state.last_potomac_upd > 300 and not state._potomac_running and FEATURES["POTOMAC"]:
             state.last_potomac_upd = now
             _spawn("POTOMAC", state.update_potomac)
+        if now - state.last_sensor_upd > 60 and not state._sensor_running and FEATURES["LOCAL_SENSOR"]:
+            state.last_sensor_upd = now
+            _spawn("SENSOR", state.update_sensor)
 
         minute_key = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
         redraw, bootstrap_loading = _screen_redraw_due(

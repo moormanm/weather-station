@@ -120,6 +120,10 @@ class DeploymentSettingsTests(unittest.TestCase):
         self.assertEqual(app["LOCATION_NAME"], "Remote station")
         self.assertTrue(app["FEATURES"]["HOURLY_FORECAST"])
 
+    def test_remote_settings_accept_a_local_sensor_url(self):
+        merged = self.apply_remote(b"[FEATURES]\nLOCAL_SENSOR=http://sensor/readings\n")
+        self.assertEqual(merged.get("FEATURES", "LOCAL_SENSOR"), "http://sensor/readings")
+
 
 class DisplayScalingTests(unittest.TestCase):
     @classmethod
@@ -490,6 +494,13 @@ class ImageLocationConfigTests(unittest.TestCase):
                 [sys.executable, str(root / "image" / "validate-settings.py"), str(settings)],
                 check=True,
             )
+            settings.write_text(settings.read_text().replace(
+                "LOCAL_SENSOR=\n", "LOCAL_SENSOR=http://10.0.0.47\n"
+            ))
+            subprocess.run(
+                [sys.executable, str(root / "image" / "validate-settings.py"), str(settings)],
+                check=True,
+            )
             config = ConfigParser()
             config.read(settings)
             self.assertEqual(config.get("LOCATION", "NAME"), "Test Station")
@@ -825,6 +836,218 @@ class CurrentTemperatureTests(unittest.TestCase):
             state._do_update_weather()
         self.assertEqual(state.nws_hilo, hilo)
         self.assertEqual(state.weather["current"]["temperature_2m"], 67)
+
+
+class LiveSensorTests(unittest.TestCase):
+    def test_feature_and_url_are_read_from_settings(self):
+        def read_config(config, path):
+            _read_test_config(config, path)
+            config.read_dict({
+                "FEATURES": {"LOCAL_SENSOR": "http://sensor.example/readings"},
+            })
+
+        with (
+            patch("pathlib.Path.exists", return_value=True),
+            patch("configparser.ConfigParser.read", read_config),
+            patch("os.makedirs"),
+        ):
+            app = runpy.run_path(ws.__file__)
+        self.assertTrue(app["FEATURES"]["LOCAL_SENSOR"])
+        self.assertEqual(app["SENSOR_URL"], "http://sensor.example/readings")
+
+    def test_missing_url_does_not_make_a_request(self):
+        with (
+            patch.dict(ws.FEATURES, {"LOCAL_SENSOR": False}),
+            patch.object(ws, "SENSOR_URL", ""),
+            patch.object(ws.urllib.request, "urlopen") as fetch,
+        ):
+            state = ws.AppState()
+            state.update_sensor()
+        fetch.assert_not_called()
+        self.assertIsNone(state.sensor_reading)
+
+    def test_sensor_history_survives_restart_and_expires(self):
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = (
+            b'{"temperature_c":20,"temperature_f":68,"humidity_percent":54}'
+        )
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(ws, "SENSOR_HISTORY_PATH", pathlib.Path(directory) / "sensor.db"),
+            patch.object(ws, "SENSOR_URL", "http://sensor"),
+            patch.dict(ws.FEATURES, {"LOCAL_SENSOR": True}),
+            patch.object(ws.urllib.request, "urlopen", return_value=response) as fetch,
+            patch.object(ws.time, "time", return_value=200000) as now,
+        ):
+            state = ws.AppState()
+            state.update_sensor()
+            self.assertEqual(state.sensor_reading, (200000, 68.0, 54.0))
+            fetch.assert_called_once_with("http://sensor", timeout=5)
+            self.assertEqual(ws.AppState().sensor_history, [(200000, 68.0, 54.0)])
+            now.return_value += ws.SENSOR_HISTORY_SECONDS + 1
+            state.update_sensor()
+            self.assertEqual(len(state.sensor_history), 1)
+            self.assertEqual(ws.AppState().sensor_history, state.sensor_history)
+            with patch.object(ws, "SENSOR_URL", "http://other-sensor"):
+                self.assertEqual(ws.AppState().sensor_history, [])
+
+    def test_bad_readings_and_network_errors_clear_current_without_losing_history(self):
+        response = MagicMock()
+        with (
+            patch.dict(ws.FEATURES, {"LOCAL_SENSOR": False}),
+            patch.object(ws, "SENSOR_URL", "http://sensor"),
+            patch.object(ws.urllib.request, "urlopen", return_value=response) as fetch,
+        ):
+            state = ws.AppState()
+            state.sensor_history = [(1, 68, 54)]
+            for payload in (
+                b'{"temperature_f":68,"humidity_percent":101}',
+                b'{"temperature_f":NaN,"humidity_percent":54}',
+                b'{"temperature_f":true,"humidity_percent":54}',
+                b'{"temperature_f":1e300,"humidity_percent":54}',
+                b'{"temperature_f":68}',
+                b'invalid',
+            ):
+                with self.subTest(payload=payload):
+                    state.sensor_reading = (1, 68, 54)
+                    response.__enter__.return_value.read.return_value = payload
+                    state.update_sensor()
+                    self.assertIsNone(state.sensor_reading)
+                    self.assertEqual(state.sensor_history, [(1, 68, 54)])
+            fetch.side_effect = TimeoutError("offline")
+            state.update_sensor()
+            self.assertIsNone(state.sensor_reading)
+            self.assertFalse(state._sensor_running)
+
+    def test_disabled_feature_does_not_open_history(self):
+        with (
+            patch.dict(ws.FEATURES, {"LOCAL_SENSOR": False}),
+            patch.object(ws.AppState, "_sensor_db") as database,
+        ):
+            ws.AppState()
+        database.assert_not_called()
+
+    def test_live_and_stale_display_without_forecast(self):
+        class StopDrawing(Exception):
+            pass
+
+        state = ws.AppState()
+        state.sensor_reading = (1000, 68, 54)
+        screen = MagicMock()
+        screen.get_size.return_value = (1920, 1080)
+        fonts = {key: MagicMock() for key in ("medium", "large", "small", "huge", "tiny")}
+        fonts["huge"].render.return_value.get_width.return_value = 200
+        with (
+            patch.dict(ws.FEATURES, {"LOCAL_SENSOR": True}),
+            patch.object(ws.time, "time", return_value=1000) as now,
+            patch.object(ws, "draw_text") as text,
+            patch.object(ws, "draw_map", side_effect=StopDrawing),
+        ):
+            with self.assertRaises(StopDrawing):
+                ws.draw_screen(screen, state, fonts, 0)
+            self.assertEqual(fonts["huge"].render.call_args.args[0], "68°")
+            self.assertTrue(any(c.args[1] == "Live  |  Humidity 54%" for c in text.call_args_list))
+            now.return_value += ws.SENSOR_STALE_SECONDS + 1
+            with self.assertRaises(StopDrawing):
+                ws.draw_screen(screen, state, fonts, 0)
+            self.assertEqual(fonts["huge"].render.call_args.args[0], "--°")
+            self.assertTrue(any(c.args[1] == "Sensor unavailable" for c in text.call_args_list))
+
+    def test_all_widgets_fit_with_sensor_enabled(self):
+        with patch.dict(ws.FEATURES, {key: True for key in ws.FEATURES}):
+            layout = ws._left_column_layout()
+        self.assertIn("LOCAL_SENSOR", [key for key, _, _ in layout])
+        self.assertGreaterEqual(next(h for key, _, h in layout if key == "HOURLY_PRECIP"), 120)
+        self.assertLessEqual(layout[-1][1] + layout[-1][2], ws._COL_Y_BOT)
+        for (_, y, h), (_, next_y, _) in zip(layout, layout[1:]):
+            self.assertLessEqual(y + h, next_y)
+
+    def test_rain_chart_gives_space_to_sensor_chart(self):
+        features = {key: key in ("HOURLY_PRECIP", "LOCAL_SENSOR") for key in ws.FEATURES}
+        with patch.dict(ws.FEATURES, features, clear=True):
+            layout = {key: h for key, _, h in ws._left_column_layout()}
+        self.assertEqual(layout["HOURLY_PRECIP"], 280)
+        self.assertEqual(layout["LOCAL_SENSOR"], 370)
+
+    def test_chart_draws_history_and_does_not_connect_outages(self):
+        state = ws.AppState()
+        state.sensor_history = [(100, 60, 50), (160, 62, 51), (500, 70, 52)]
+        with (
+            patch.object(ws.time, "time", return_value=500),
+            patch.object(ws, "draw_text"),
+            patch.object(ws._Draw, "rect"),
+            patch.object(ws._Draw, "line") as line,
+            patch.object(ws._Draw, "circle") as circle,
+        ):
+            ws.draw_sensor_widget(MagicMock(), state, {"tiny": MagicMock(), "small": MagicMock()}, 80, 310)
+        self.assertEqual(line.call_count, 1)
+        self.assertEqual(circle.call_count, 2)
+
+    def test_chart_scales_time_axis_to_available_history(self):
+        state = ws.AppState()
+        now = 100000
+        fonts = {"tiny": MagicMock(), "small": MagicMock()}
+        for age, expected_label, min_width in ((300, "1h ago", 30), (86340, "24h ago", 400)):
+            with self.subTest(age=age):
+                state.sensor_history = [(now - age, 60, 50), (now, 62, 51)]
+                with (
+                    patch.object(ws.time, "time", return_value=now),
+                    patch.object(ws, "draw_text") as text,
+                    patch.object(ws._Draw, "rect"),
+                    patch.object(ws._Draw, "circle") as circle,
+                ):
+                    ws.draw_sensor_widget(MagicMock(), state, fonts, 80, 310)
+                start = circle.call_args_list[0].args[2][0]
+                end = circle.call_args_list[1].args[2][0]
+                self.assertGreaterEqual(end - start, min_width)
+                self.assertTrue(any(c.args[1] == expected_label for c in text.call_args_list))
+
+    def test_chart_temperature_scale_expands_for_extremes(self):
+        state = ws.AppState()
+        fonts = {"tiny": MagicMock(), "small": MagicMock()}
+        for temp, low, high, expected_y in (
+            (55, "0°", "110°", 373),
+            (-10.5, "-11°", "110°", 404),
+            (120.5, "0°", "121°", 343),
+        ):
+            with self.subTest(temp=temp):
+                state.sensor_history = [(1000, temp, 50)]
+                with (
+                    patch.object(ws.time, "time", return_value=1000),
+                    patch.object(ws, "draw_text") as text,
+                    patch.object(ws._Draw, "rect"),
+                    patch.object(ws._Draw, "circle") as circle,
+                ):
+                    ws.draw_sensor_widget(MagicMock(), state, fonts, 80, 310)
+                labels = [call.args[1] for call in text.call_args_list]
+                self.assertIn(low, labels)
+                self.assertIn(high, labels)
+                self.assertEqual(circle.call_args.args[2][1], expected_y)
+
+    def test_chart_labels_nearest_reading_at_each_hour_without_filling_gaps(self):
+        state = ws.AppState()
+        hour = int(ws.datetime.fromtimestamp(200000).replace(
+            minute=0, second=0, microsecond=0
+        ).timestamp())
+        state.sensor_history = [
+            (hour + 20, 57, 50),
+            (hour + 3600 - 50, 65, 50),
+            (hour + 3600 + 20, 68, 50),
+            (hour + 3 * 3600 + 20, 75, 50),
+        ]
+        with (
+            patch.object(ws.time, "time", return_value=hour + 4 * 3600 - 1),
+            patch.object(ws, "draw_text") as text,
+            patch.object(ws._Draw, "rect"),
+            patch.object(ws._Draw, "circle"),
+            patch.object(ws._Draw, "line"),
+        ):
+            ws.draw_sensor_widget(MagicMock(), state, {"tiny": MagicMock(), "small": MagicMock()}, 80, 310)
+        annotations = [call for call in text.call_args_list if call.args[3] == ws.ACCENT]
+        self.assertEqual([call.args[1] for call in annotations], ["57°", "68°", "75°"])
+        xs = [call.args[4] for call in annotations]
+        self.assertLess(xs[0], xs[1])
+        self.assertLess(xs[1], xs[2])
 
 
 class RemovedFeatureTests(unittest.TestCase):

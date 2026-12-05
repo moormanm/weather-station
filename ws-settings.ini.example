@@ -31,6 +31,9 @@ HOURLY_FORECAST=false
 HOURLY_PRECIP=false
 SUNTIME=false
 POTOMAC=false
+# Set the sensor URL to show live readings and a 24-hour temperature chart.
+# Example: LOCAL_SENSOR=http://10.0.0.47
+LOCAL_SENSOR=
 
 [GENERAL]
 # Optional: load deployments/<DEPLOYMENT_ID>.ini from GitHub at startup.
