@@ -913,8 +913,8 @@ class ForecastTableTests(unittest.TestCase):
         ):
             ws.draw_screen(screen, state, fonts, 0)
         sensor.assert_called_once()
-        self.assertEqual(sensor.call_args.args[3:], (1490, 678))
-        self.assertEqual(sensor.call_args.kwargs, {"w": 390, "h": 322})
+        self.assertEqual(sensor.call_args.args[3:], (1400, 798))
+        self.assertEqual(sensor.call_args.kwargs, {"w": 480, "h": 202})
 
     def test_table_keeps_daily_values_and_missing_forecast_rows(self):
         state = ws.AppState()

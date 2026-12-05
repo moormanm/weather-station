@@ -2245,8 +2245,8 @@ def draw_screen(screen, state, fonts, tick):
             humidity_label = f"{round(meteo_humidity)}%" if isinstance(meteo_humidity, (int, float)) and math.isfinite(meteo_humidity) else "--%"
             aqi_label = str(state.air_quality) if state.air_quality is not None else "--"
             draw_text(screen, f"Open-Meteo {temp_label}  |  Humidity {humidity_label}",
-                      fonts.get("table", fonts["tiny"]), GOLD, 60, 280)
-            meteo_font = fonts.get("table", fonts["tiny"])
+                      fonts["tiny"], GOLD, 60, 280)
+            meteo_font = fonts["tiny"]
             meteo_width = meteo_font.render(
                 f"Open-Meteo {temp_label}  |  Humidity {humidity_label}", True, GOLD
             ).get_width()
@@ -2281,14 +2281,14 @@ def draw_screen(screen, state, fonts, tick):
         draw_wind_widget(screen, state, fonts, map_center_x, my + mh + 50)
 
         # 10-Day Forecast
-        forecast_x, forecast_y, row_h = W - 430, 140, 48
+        forecast_x, forecast_y, row_h = W - 520, 140, 60
         table_font = fonts.get("table", fonts["tiny"])
-        _Draw.rect(screen, PANEL, (forecast_x, forecast_y, 390, 34 + 10 * row_h), border_radius=15)
-        for label, dx in (("Day", 12), ("Weather", 94), ("High", 258), ("Low", 301), ("Rain", 348)):
+        _Draw.rect(screen, PANEL, (forecast_x, forecast_y, 480, 34 + 10 * row_h), border_radius=15)
+        for label, dx in (("Day", 12), ("Weather", 140), ("High", 336), ("Low", 385), ("Rain", 432)):
             draw_text(screen, label, table_font, TEXT_DIM, forecast_x + dx, forecast_y + 10)
         for i in range(10):
             ry = forecast_y + 34 + i * row_h
-            _Draw.line(screen, BG, (forecast_x + 8, ry), (forecast_x + 382, ry), 1)
+            _Draw.line(screen, BG, (forecast_x + 8, ry), (forecast_x + 472, ry), 1)
             row_has_daily = has_daily and all(
                 len(daily.get(key, [])) > i for key in
                 ("time", "weather_code", "temperature_2m_max", "temperature_2m_min", "precipitation_sum")
@@ -2296,7 +2296,7 @@ def draw_screen(screen, state, fonts, tick):
             if row_has_daily:
                 dt = datetime.strptime(daily["time"][i], "%Y-%m-%d")
                 code = daily["weather_code"][i]
-                draw_weather_icon(screen, code, forecast_x + 70, ry + row_h // 2, 30, GOLD)
+                draw_weather_icon(screen, code, forecast_x + 100, ry + row_h // 2, 32, GOLD)
                 desc = WMO_DESC.get(code, "")
                 hi, lo = _daily_temperatures(daily, i, state.nws_hilo)
                 hi, lo = f"{hi}°", f"{lo}°"
@@ -2311,17 +2311,17 @@ def draw_screen(screen, state, fonts, tick):
                       TEXT_DIM, forecast_x + 12, cy + 12, anchor="midleft")
             desc_lines = desc.rsplit(" ", 1) if len(desc) > 16 and " " in desc else [desc]
             for line, text in enumerate(desc_lines):
-                text_y = cy + (line - (len(desc_lines) - 1) / 2) * 22
-                draw_text(screen, text, table_font, ACCENT, forecast_x + 94, text_y, anchor="midleft")
-            draw_text(screen, hi, table_font, TEXT_BRIGHT, forecast_x + 280, cy, anchor="midright")
-            draw_text(screen, lo, table_font, TEXT_DIM, forecast_x + 325, cy, anchor="midright")
+                text_y = cy + (line - (len(desc_lines) - 1) / 2) * 26
+                draw_text(screen, text, table_font, ACCENT, forecast_x + 140, text_y, anchor="midleft")
+            draw_text(screen, hi, table_font, TEXT_BRIGHT, forecast_x + 366, cy, anchor="midright")
+            draw_text(screen, lo, table_font, TEXT_DIM, forecast_x + 415, cy, anchor="midright")
             draw_text(screen, rain, table_font, RAIN if row_has_daily and precip_in > 0.01 else TEXT_DIM,
-                      forecast_x + 380, cy, anchor="midright")
+                      forecast_x + 470, cy, anchor="midright")
 
         if sensor_enabled:
             sensor_y = forecast_y + 34 + 10 * row_h + 24
             draw_sensor_widget(screen, state, fonts, forecast_x, sensor_y,
-                               w=390, h=_COL_Y_BOT - sensor_y)
+                               w=480, h=_COL_Y_BOT - sensor_y)
 
         # Left-column dynamic layout — positions and heights computed by _left_column_layout()
         for _wkey, _wy, _wh in _left_column_layout():
@@ -2454,7 +2454,7 @@ def main():
         "small":  _RenderFont(regular_font_path, 30, screen.scale),
         "tiny":   _RenderFont(regular_font_path, 20, screen.scale),
         "sensor": _RenderFont(regular_font_path, 12, screen.scale),
-        "table":  _RenderFont(regular_font_path, 18, screen.scale),
+        "table":  _RenderFont(regular_font_path, 22, screen.scale),
     }
 
     state = AppState()
