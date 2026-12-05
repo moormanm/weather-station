@@ -308,7 +308,7 @@ class DisplayScalingTests(unittest.TestCase):
                             ws.draw_screen(screen, state, fonts, 0)
                         pixels = screen.surface
                         map_y = screen.point((0, 300))[1]
-                        map_edges = [x for x in range(round(550 * screen.scale), round(1400 * screen.scale)) if pixels.get_at((x, map_y))[:3] != ws.BG]
+                        map_edges = [x for x in range(round(550 * screen.scale), round(1350 * screen.scale)) if pixels.get_at((x, map_y))[:3] != ws.BG]
                         compass_y = screen.point((0, 886))[1]
                         compass_edges = [x for x in range(round(550 * screen.scale), round(1400 * screen.scale)) if pixels.get_at((x, compass_y))[:3] == ws.TEXT_DIM]
                         expected_width = round(768 * screen.scale)
@@ -779,6 +779,35 @@ class ImageSetupTests(unittest.TestCase):
 
 
 class CurrentTemperatureTests(unittest.TestCase):
+    def test_air_quality_categories_and_missing_reading(self):
+        screen = MagicMock()
+        font = MagicMock()
+        font.render.return_value.get_width.return_value = 180
+        cases = (
+            (0, (0, 228, 0), "Good"),
+            (50, (0, 228, 0), "Good"),
+            (51, (255, 255, 0), "Moderate"),
+            (100, (255, 255, 0), "Moderate"),
+            (101, (255, 126, 0), "Unhealthy for Sensitive Groups"),
+            (150, (255, 126, 0), "Unhealthy for Sensitive Groups"),
+            (151, (255, 0, 0), "Unhealthy"),
+            (200, (255, 0, 0), "Unhealthy"),
+            (201, (143, 63, 151), "Very Unhealthy"),
+            (300, (143, 63, 151), "Very Unhealthy"),
+            (301, (126, 0, 35), "Hazardous"),
+        )
+        for value, color, category in cases:
+            with self.subTest(aqi=value), patch.object(ws, "draw_text") as text, \
+                    patch.object(ws._Draw, "rect") as rect:
+                ws.draw_air_quality(screen, font, value)
+                self.assertEqual(text.call_args_list[0].args[1], f"Air Quality: {value}")
+                self.assertEqual(text.call_args_list[1].args[1], f"({category})")
+                rect.assert_called_once_with(screen, color, (248, 310, 14, 14))
+        with patch.object(ws, "draw_text") as text, patch.object(ws._Draw, "rect") as rect:
+            ws.draw_air_quality(screen, font, None)
+            self.assertEqual(text.call_args.args[1], "Air Quality: --")
+            rect.assert_not_called()
+
     def test_air_quality_failure_and_recovery_do_not_replace_weather(self):
         state = ws.AppState()
         state.weather = {"current": {"temperature_2m": 65}}
@@ -794,6 +823,25 @@ class CurrentTemperatureTests(unittest.TestCase):
             self.assertEqual(state.air_quality, 45)
         self.assertEqual(state.weather["current"]["temperature_2m"], 65)
 
+    def test_air_quality_shows_when_weather_is_unavailable(self):
+        state = ws.AppState()
+        state.air_quality = 66
+        screen = MagicMock()
+        screen.get_size.return_value = (1920, 1080)
+        fonts = {key: MagicMock() for key in ("medium", "large", "small", "huge", "tiny")}
+        fonts["tiny"].render.return_value.get_width.return_value = 180
+        with (
+            patch.dict(ws.FEATURES, {"LOCAL_SENSOR": False}),
+            patch.object(ws, "draw_text") as text,
+            patch.object(ws._Draw, "rect"),
+            patch.object(ws, "draw_map", side_effect=RuntimeError("stop")),
+            self.assertRaisesRegex(RuntimeError, "stop"),
+        ):
+            ws.draw_screen(screen, state, fonts, 0)
+        labels = [call.args[1] for call in text.call_args_list]
+        self.assertIn("Air Quality: 66", labels)
+        self.assertIn("(Moderate)", labels)
+
     def test_top_left_shows_both_sources_and_missing_humidity(self):
         class StopDrawing(Exception):
             pass
@@ -808,11 +856,13 @@ class CurrentTemperatureTests(unittest.TestCase):
         screen.get_size.return_value = (1920, 1080)
         fonts = {key: MagicMock() for key in ("medium", "large", "small", "huge", "tiny")}
         fonts["huge"].render.return_value.get_width.return_value = 200
+        fonts["tiny"].render.return_value.get_width.return_value = 180
         with (
             patch.dict(ws.FEATURES, {"LOCAL_SENSOR": True}),
             patch.object(ws.time, "time", return_value=1000),
             patch.object(ws, "draw_text") as text,
             patch.object(ws, "draw_weather_icon"),
+            patch.object(ws._Draw, "rect"),
             patch.object(ws, "draw_map", side_effect=StopDrawing),
         ):
             with self.assertRaises(StopDrawing):
@@ -823,10 +873,11 @@ class CurrentTemperatureTests(unittest.TestCase):
             live = next(c for c in text.call_args_list if c.args[1] == "Live 68°  |  Humidity 54%")
             self.assertEqual(live.args[4:], (60, 254))
             self.assertIn("Open-Meteo 65°  |  Humidity 72%", labels)
-            self.assertIn("|  US AQI 66", labels)
+            self.assertIn("Air Quality: 66", labels)
+            self.assertIn("(Moderate)", labels)
             meteo = next(c for c in text.call_args_list if c.args[1] == "Open-Meteo 65°  |  Humidity 72%")
-            aqi = next(c for c in text.call_args_list if c.args[1] == "|  US AQI 66")
-            self.assertEqual(meteo.args[5], aqi.args[5])
+            aqi = next(c for c in text.call_args_list if c.args[1] == "Air Quality: 66")
+            self.assertGreater(aqi.args[5], meteo.args[5])
             state.weather["current"]["relative_humidity_2m"] = None
             with self.assertRaises(StopDrawing):
                 ws.draw_screen(screen, state, fonts, 0)
@@ -876,8 +927,8 @@ class CurrentTemperatureTests(unittest.TestCase):
             patch.object(ws, "draw_hourly_widget") as hourly,
         ):
             ws.draw_screen(screen, state, fonts, 0)
-        self.assertEqual(suntime.call_args.args[4], 310)
-        self.assertEqual(hourly.call_args.args[4], 402)
+        self.assertEqual(suntime.call_args.args[4], 340)
+        self.assertEqual(hourly.call_args.args[4], 432)
 
     def test_update_keeps_nws_highs_and_lows(self):
         state = ws.AppState()
@@ -913,8 +964,8 @@ class ForecastTableTests(unittest.TestCase):
         ):
             ws.draw_screen(screen, state, fonts, 0)
         sensor.assert_called_once()
-        self.assertEqual(sensor.call_args.args[3:], (1400, 798))
-        self.assertEqual(sensor.call_args.kwargs, {"w": 480, "h": 202})
+        self.assertEqual(sensor.call_args.args[3:], (1360, 798))
+        self.assertEqual(sensor.call_args.kwargs, {"w": 520, "h": 202})
 
     def test_table_keeps_daily_values_and_missing_forecast_rows(self):
         state = ws.AppState()
@@ -1189,12 +1240,15 @@ class LiveSensorTests(unittest.TestCase):
             self.assertTrue(any(c.args[1] == "Live --°  |  Humidity --%" for c in text.call_args_list))
 
     def test_all_widgets_fit_with_sensor_enabled(self):
-        with patch.dict(ws.FEATURES, {key: True for key in ws.FEATURES}):
-            layout = ws._left_column_layout()
-        self.assertNotIn("LOCAL_SENSOR", [key for key, _, _ in layout])
-        self.assertLessEqual(layout[-1][1] + layout[-1][2], ws._COL_Y_BOT)
-        for (_, y, h), (_, next_y, _) in zip(layout, layout[1:]):
-            self.assertLessEqual(y + h, next_y)
+        for sensor in (False, True):
+            with self.subTest(sensor=sensor), patch.dict(
+                ws.FEATURES, {key: sensor if key == "LOCAL_SENSOR" else True for key in ws.FEATURES}
+            ):
+                layout = ws._left_column_layout()
+            self.assertNotIn("LOCAL_SENSOR", [key for key, _, _ in layout])
+            self.assertLessEqual(layout[-1][1] + layout[-1][2], ws._COL_Y_BOT)
+            for (_, y, h), (_, next_y, _) in zip(layout, layout[1:]):
+                self.assertLessEqual(y + h, next_y)
 
     def test_sensor_does_not_use_left_column_space(self):
         features = {key: key in ("HOURLY_PRECIP", "LOCAL_SENSOR") for key in ws.FEATURES}

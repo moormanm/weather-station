@@ -1690,7 +1690,7 @@ def draw_osv_widget(screen, state, fonts, x, y, w=480):
 _COL_X        = 60    # x for text-only widgets (SUNTIME title row)
 _COL_WIDGET_X = 80    # x for chart / bar widgets
 _COL_W        = 440   # width for chart / bar widgets  (right edge at x = 520)
-_COL_Y_TOP    = 310   # top of dynamic zone (just below current-temp / icon block)
+_COL_Y_TOP    = 340   # top of dynamic zone (just below current-temp / icon block)
 _COL_Y_BOT    = 1000  # bottom of dynamic zone (above MOTD bar)
 _COL_MAX_GAP  = 40    # maximum gap between adjacent widgets (actual gap is computed dynamically)
 _COL_MAX_H    = 400   # maximum height a growable widget may reach
@@ -1735,7 +1735,7 @@ def _left_column_layout():
     heights     = [mn for _, mn, _ in active]
     grow_idxs   = [i for i, (_, _, grow) in enumerate(active) if grow]
 
-    if FEATURES.get("LOCAL_SENSOR") and sum_min > available and grow_idxs:
+    if sum_min > available and grow_idxs:
         excess = sum_min - available
         for i in grow_idxs:
             reduction = min(excess, math.ceil(excess / (len(grow_idxs) - grow_idxs.index(i))))
@@ -2195,6 +2195,26 @@ def _daily_temperatures(daily, index, nws_hilo):
     return round(hi), round(lo)
 
 
+def draw_air_quality(screen, font, aqi):
+    label = f"Air Quality: {aqi if aqi is not None else '--'}"
+    draw_text(screen, label, font, TEXT_DIM, 60, 306)
+    if aqi is None:
+        return
+    for limit, color, category in (
+        (50, (0, 228, 0), "Good"),
+        (100, (255, 255, 0), "Moderate"),
+        (150, (255, 126, 0), "Unhealthy for Sensitive Groups"),
+        (200, (255, 0, 0), "Unhealthy"),
+        (300, (143, 63, 151), "Very Unhealthy"),
+        (float("inf"), (126, 0, 35), "Hazardous"),
+    ):
+        if aqi <= limit:
+            break
+    box_x = 60 + font.render(label, True, TEXT_DIM).get_width() + 8
+    _Draw.rect(screen, color, (box_x, 310, 14, 14))
+    draw_text(screen, f"({category})", font, TEXT_DIM, box_x + 22, 306)
+
+
 def draw_screen(screen, state, fonts, tick):
     screen.fill(BG)
     W, H = screen.get_size()
@@ -2243,15 +2263,8 @@ def draw_screen(screen, state, fonts, tick):
             meteo_humidity = (cur or {}).get("relative_humidity_2m")
             temp_label = f"{round(meteo_temp)}°" if isinstance(meteo_temp, (int, float)) and math.isfinite(meteo_temp) else "--°"
             humidity_label = f"{round(meteo_humidity)}%" if isinstance(meteo_humidity, (int, float)) and math.isfinite(meteo_humidity) else "--%"
-            aqi_label = str(state.air_quality) if state.air_quality is not None else "--"
             draw_text(screen, f"Open-Meteo {temp_label}  |  Humidity {humidity_label}",
                       fonts["tiny"], GOLD, 60, 280)
-            meteo_font = fonts["tiny"]
-            meteo_width = meteo_font.render(
-                f"Open-Meteo {temp_label}  |  Humidity {humidity_label}", True, GOLD
-            ).get_width()
-            aqi_color = (GREEN if state.air_quality <= 50 else GOLD if state.air_quality <= 100 else RED) if state.air_quality is not None else TEXT_DIM
-            draw_text(screen, f"|  US AQI {aqi_label}", meteo_font, aqi_color, 60 + meteo_width + 10, 280)
         else:
             bootstrap_loading = (not weather_loaded_once) and (time.time() - started_at < 90)
             if bootstrap_loading:
@@ -2260,11 +2273,7 @@ def draw_screen(screen, state, fonts, tick):
             else:
                 draw_text(screen, "Forecast unavailable", fonts["small"], GOLD, 60, 132)
                 draw_text(screen, "Weather API offline", fonts["tiny"], TEXT_DIM, 60, 170)
-
-
-        if not sensor_enabled and not has_current:
-            aqi_label = str(state.air_quality) if state.air_quality is not None else "--"
-            draw_text(screen, f"US AQI {aqi_label}", fonts["tiny"], TEXT_DIM, 60, 280)
+        draw_air_quality(screen, fonts["tiny"], state.air_quality)
 
         # Keep the map centered on the screen, independent of the side panels.
         mw, mh = 820, 720
@@ -2281,14 +2290,16 @@ def draw_screen(screen, state, fonts, tick):
         draw_wind_widget(screen, state, fonts, map_center_x, my + mh + 50)
 
         # 10-Day Forecast
-        forecast_x, forecast_y, row_h = W - 520, 140, 60
+        forecast_x, forecast_y, row_h = W - 560, 140, 60
         table_font = fonts.get("table", fonts["tiny"])
-        _Draw.rect(screen, PANEL, (forecast_x, forecast_y, 480, 34 + 10 * row_h), border_radius=15)
-        for label, dx in (("Day", 12), ("Weather", 140), ("High", 336), ("Low", 385), ("Rain", 432)):
+        _Draw.rect(screen, PANEL, (forecast_x, forecast_y, 520, 34 + 10 * row_h), border_radius=15)
+        for label, dx in (("Day", 12), ("Weather", 140)):
             draw_text(screen, label, table_font, TEXT_DIM, forecast_x + dx, forecast_y + 10)
+        for label, dx in (("High", 370), ("Low", 437), ("Rain", 510)):
+            draw_text(screen, label, table_font, TEXT_DIM, forecast_x + dx, forecast_y + 10, anchor="topright")
         for i in range(10):
             ry = forecast_y + 34 + i * row_h
-            _Draw.line(screen, BG, (forecast_x + 8, ry), (forecast_x + 472, ry), 1)
+            _Draw.line(screen, BG, (forecast_x + 8, ry), (forecast_x + 512, ry), 1)
             row_has_daily = has_daily and all(
                 len(daily.get(key, [])) > i for key in
                 ("time", "weather_code", "temperature_2m_max", "temperature_2m_min", "precipitation_sum")
@@ -2313,15 +2324,15 @@ def draw_screen(screen, state, fonts, tick):
             for line, text in enumerate(desc_lines):
                 text_y = cy + (line - (len(desc_lines) - 1) / 2) * 26
                 draw_text(screen, text, table_font, ACCENT, forecast_x + 140, text_y, anchor="midleft")
-            draw_text(screen, hi, table_font, TEXT_BRIGHT, forecast_x + 366, cy, anchor="midright")
-            draw_text(screen, lo, table_font, TEXT_DIM, forecast_x + 415, cy, anchor="midright")
+            draw_text(screen, hi, table_font, TEXT_BRIGHT, forecast_x + 370, cy, anchor="midright")
+            draw_text(screen, lo, table_font, TEXT_DIM, forecast_x + 437, cy, anchor="midright")
             draw_text(screen, rain, table_font, RAIN if row_has_daily and precip_in > 0.01 else TEXT_DIM,
-                      forecast_x + 470, cy, anchor="midright")
+                      forecast_x + 510, cy, anchor="midright")
 
         if sensor_enabled:
             sensor_y = forecast_y + 34 + 10 * row_h + 24
             draw_sensor_widget(screen, state, fonts, forecast_x, sensor_y,
-                               w=480, h=_COL_Y_BOT - sensor_y)
+                               w=520, h=_COL_Y_BOT - sensor_y)
 
         # Left-column dynamic layout — positions and heights computed by _left_column_layout()
         for _wkey, _wy, _wh in _left_column_layout():
