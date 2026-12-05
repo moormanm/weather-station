@@ -651,6 +651,7 @@ class AppState:
         self.screen_dirty = True
         self.weather_loaded_once = False
         self.weather = None
+        self.air_quality = None
         self.nws_hilo = {}              # {date_str: (hi_f, lo_f)} from NWS observed+forecast
         self.nws_hourly_precip = None   # NWS hourly POP data mapped to open-meteo style hourly keys
         self.nws_hourly_temp = None     # NWS hourly temp data mapped to open-meteo style hourly keys
@@ -684,6 +685,7 @@ class AppState:
         self._potomac_running = False
         self.sensor_reading = None
         self.sensor_history = []
+        self.meteo_history = []
         self.last_sensor_upd = 0
         self._sensor_running = False
         self.lock = threading.Lock()
@@ -694,13 +696,43 @@ class AppState:
         self.runtime_error_at = 0
         if FEATURES["LOCAL_SENSOR"]:
             self.sensor_history = self._load_sensor_history()
+            try:
+                with closing(self._sensor_db()) as db, db:
+                    self.meteo_history = db.execute(
+                        "SELECT timestamp, temperature FROM meteo_readings "
+                        "WHERE location = ? AND timestamp BETWEEN ? AND ? ORDER BY timestamp",
+                        (f"{LATITUDE},{LONGITUDE}", time.time() - SENSOR_HISTORY_SECONDS, time.time()),
+                    ).fetchall()
+            except (OSError, sqlite3.Error) as error:
+                print(f"Open-Meteo history unavailable: {error}")
 
     def _sensor_db(self):
         SENSOR_HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
         db = sqlite3.connect(str(SENSOR_HISTORY_PATH), timeout=5)
         db.execute("CREATE TABLE IF NOT EXISTS readings "
                    "(url TEXT, timestamp REAL, temperature REAL, humidity REAL)")
+        db.execute("CREATE TABLE IF NOT EXISTS meteo_readings "
+                   "(location TEXT, timestamp REAL, temperature REAL)")
         return db
+
+    def _record_meteo_temperature(self, data):
+        temp = (data.get("current") or {}).get("temperature_2m")
+        if isinstance(temp, bool) or not isinstance(temp, (int, float)) or not math.isfinite(temp):
+            return
+        now = time.time()
+        with self.lock:
+            self.meteo_history = [r for r in self.meteo_history
+                                  if now - SENSOR_HISTORY_SECONDS <= r[0] <= now]
+            self.meteo_history.append((now, float(temp)))
+            self.screen_dirty = True
+        try:
+            with closing(self._sensor_db()) as db, db:
+                db.execute("DELETE FROM meteo_readings WHERE timestamp < ?",
+                           (now - SENSOR_HISTORY_SECONDS,))
+                db.execute("INSERT INTO meteo_readings VALUES (?, ?, ?)",
+                           (f"{LATITUDE},{LONGITUDE}", now, float(temp)))
+        except (OSError, sqlite3.Error) as error:
+            print(f"Open-Meteo history unavailable: {error}")
 
     def _load_sensor_history(self):
         try:
@@ -747,7 +779,7 @@ class AppState:
                     db.execute("INSERT INTO readings VALUES (?, ?, ?, ?)", (SENSOR_URL, *reading))
             except (OSError, sqlite3.Error) as error:
                 print(f"Sensor history unavailable: {error}")
-        except (OSError, ValueError, KeyError, TypeError, OverflowError) as error:
+        except Exception as error:
             print(f"Sensor unavailable: {error}")
             with self.lock:
                 self.sensor_reading = None
@@ -782,8 +814,26 @@ class AppState:
         self._weather_running = True
         try:
             self._do_update_weather()
+            self.update_air_quality()
         finally:
             self._weather_running = False
+
+    def update_air_quality(self):
+        aqi = None
+        try:
+            url = ("https://air-quality-api.open-meteo.com/v1/air-quality"
+                   f"?latitude={LATITUDE}&longitude={LONGITUDE}&current=us_aqi")
+            raw = _cached_fetch(url, 3600, timeout=5, retries=0)
+            value = (json.loads(raw).get("current") or {}).get("us_aqi") if raw else None
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not math.isfinite(value) or value < 0):
+                raise ValueError("Invalid air-quality reading")
+            aqi = round(value)
+        except Exception as error:
+            print(f"Air quality unavailable: {error}")
+        with self.lock:
+            self.air_quality = aqi
+            self.screen_dirty = True
 
     def _do_update_weather(self):
         if time.time() < self.backoff_until:
@@ -797,8 +847,8 @@ class AppState:
         url = (f"https://api.open-meteo.com/v1/forecast?latitude={LATITUDE}&longitude={LONGITUDE}"
                f"&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,sunrise,sunset"
                f"&hourly=temperature_2m,relative_humidity_2m,precipitation_probability"
-               f"&current=temperature_2m,weather_code,wind_speed_10m,wind_direction_10m"
-               f"&temperature_unit=fahrenheit&timezone={timezone}&forecast_days=7")
+               f"&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m,wind_direction_10m"
+               f"&temperature_unit=fahrenheit&timezone={timezone}&forecast_days=10")
         raw = _cached_fetch(url, _TTL_OPEN_METEO, timeout=20, retries=3, retry_delay=2.0)
         if raw == "RATE_LIMITED":
             self.backoff_until = time.time() + 1800
@@ -841,6 +891,8 @@ class AppState:
                 self.weather_loaded_once = True
                 self.last_weather_upd = time.time()
 
+            if FEATURES["LOCAL_SENSOR"]:
+                self._record_meteo_temperature(data)
             if nws_error is None:
                 self.clear_runtime_error("WEATHER")
             else:
@@ -1653,7 +1705,6 @@ _COL_CATALOG = [
     ("HOURLY_FORECAST", 150,  True),
     ("HOURLY_PRECIP",   150,  True),
     ("POTOMAC",         120,  True),
-    ("LOCAL_SENSOR",    120,  True),
 ]
 
 
@@ -1699,14 +1750,6 @@ def _left_column_layout():
         fi = grow_idxs[0]
         heights[fi] = min(heights[fi] + remainder, _COL_MAX_H)
 
-    keys = [key for key, _, _ in active]
-    if "HOURLY_PRECIP" in keys and "LOCAL_SENSOR" in keys:
-        rain_idx, sensor_idx = keys.index("HOURLY_PRECIP"), keys.index("LOCAL_SENSOR")
-        transfer = min(60, max(0, heights[rain_idx] - 120),
-                       max(0, _COL_MAX_H - heights[sensor_idx]))
-        heights[rain_idx] -= transfer
-        heights[sensor_idx] += transfer
-
     # Recompute the actual gap from the final heights so any unclaimed space
     # (e.g. charts hitting _COL_MAX_H) is still distributed evenly
     total_h    = sum(heights)
@@ -1727,30 +1770,38 @@ def draw_sensor_widget(screen, state, fonts, x, y, w=440, h=120):
     draw_text(screen, "Last 24 Hours Temp", fonts["tiny"], TEXT_DIM, x, y + 4)
     now = time.time()
     readings = [r for r in state.sensor_history if now - SENSOR_HISTORY_SECONDS <= r[0] <= now]
-    if not readings:
-        draw_text(screen, "No sensor data", fonts["small"], TEXT_DIM,
+    meteo = [r for r in state.meteo_history if now - SENSOR_HISTORY_SECONDS <= r[0] <= now]
+    all_readings = readings + meteo
+    if not all_readings:
+        draw_text(screen, "No temperature data", fonts["small"], TEXT_DIM,
                   x + w // 2, panel_y + panel_h // 2, anchor="center")
         return
-    chart_x, chart_y = x + 12, panel_y + 8
-    chart_w, chart_h = w - 24, panel_h - 34
-    hours = min(24, max(1, math.ceil((now - min(r[0] for r in readings)) / 3600)))
+    legend_font = fonts.get("sensor", fonts["tiny"])
+    draw_text(screen, "Local", legend_font, ACCENT, x + 12, panel_y + 5)
+    draw_text(screen, "Open-Meteo", legend_font, GOLD, x + 85, panel_y + 5)
+    chart_x, chart_y = x + 12, panel_y + 28
+    chart_w, chart_h = w - 24, panel_h - 54
+    hours = min(24, max(1, math.ceil((now - min(r[0] for r in all_readings)) / 3600)))
     span = hours * 3600
-    low = min(0, math.floor(min(r[1] for r in readings)))
-    high = max(110, math.ceil(max(r[1] for r in readings)))
-    points = [
-        (chart_x + int((t - (now - span)) / span * chart_w),
-         chart_y + chart_h - int((temp - low) / (high - low) * chart_h))
-        for t, temp, _ in readings
-    ]
-    for i, point in enumerate(points):
-        if i and readings[i][0] - readings[i - 1][0] <= SENSOR_STALE_SECONDS:
-            _Draw.line(screen, ACCENT, points[i - 1], point, 2)
-        else:
-            _Draw.circle(screen, ACCENT, point, 2)
+    low = math.floor(min(r[1] for r in all_readings)) - 20
+    high = math.ceil(max(r[1] for r in all_readings)) + 20
+    for series, color in ((meteo, GOLD), (readings, ACCENT)):
+        points = [
+            (chart_x + int((r[0] - (now - span)) / span * chart_w),
+             chart_y + chart_h - int((r[1] - low) / (high - low) * chart_h))
+            for r in series
+        ]
+        for i, point in enumerate(points):
+            if i and series[i][0] - series[i - 1][0] <= SENSOR_STALE_SECONDS:
+                _Draw.line(screen, color, points[i - 1], point, 2)
+            else:
+                _Draw.circle(screen, color, point, 2)
     first_minute = math.ceil((now - span) / 60) * 60
     for minute in range(first_minute, int(now) + 1, 60):
         if datetime.fromtimestamp(minute).minute != 0:
             continue
+        if not readings:
+            break
         reading = min(readings, key=lambda r: abs(r[0] - minute))
         if abs(reading[0] - minute) > 90:
             continue
@@ -2020,12 +2071,12 @@ def draw_hourly_precip_widget(screen, state, fonts, x, y, w=440, h=200):
             draw_text(screen, f"{int(round(pct))}%", fonts["tiny"], ACCENT, om_x + bar_w // 2, om_lbl_y, anchor="midbottom")
 
     hour_y = chart_y + chart_h + 2
-    for i in range(1, n):
+    for i in range(n):
         hr = int(s_times[i][11:13])
         ampm = "a" if hr < 12 else "p"
         h12 = hr % 12 or 12
         draw_text(screen, f"{h12}{ampm}", fonts["tiny"], TEXT_DIM,
-                  chart_x + int(i * slot_w), hour_y, anchor="midtop")
+                  chart_x + int((i + 0.5) * slot_w), hour_y, anchor="midtop")
 
     if show_alt:
         legend_x = x + 300
@@ -2179,15 +2230,28 @@ def draw_screen(screen, state, fonts, tick):
         sensor_live = bool(sensor and 0 <= time.time() - sensor[0] <= SENSOR_STALE_SECONDS)
         if sensor_enabled or has_current:
             temp_str = (f"{round(sensor[1])}°" if sensor_live else "--°") if sensor_enabled else f"{round(cur['temperature_2m'])}°"
-            temp_surf = fonts["huge"].render(temp_str, True, TEXT_BRIGHT)
+            temp_font = fonts.get("current", fonts["huge"])
+            temp_surf = temp_font.render(temp_str, True, TEXT_BRIGHT)
             screen.blit(temp_surf, (60, 100))
             if has_current:
                 icon_x = 60 + temp_surf.get_width() + 18 + 65
                 draw_weather_icon(screen, cur["weather_code"], icon_x, 100 + temp_surf.get_height() // 2, 130, GOLD)
             if sensor_enabled:
-                label = f"Live  |  Humidity {round(sensor[2])}%" if sensor_live else "Sensor unavailable"
-                draw_text(screen, label, fonts["tiny"], TEXT_DIM,
-                          min(60 + temp_surf.get_width() + 18, 300), 275)
+                label = f"Live {round(sensor[1])}°  |  Humidity {round(sensor[2])}%" if sensor_live else "Live --°  |  Humidity --%"
+                draw_text(screen, label, fonts["tiny"], ACCENT, 60, 254)
+            meteo_temp = (cur or {}).get("temperature_2m")
+            meteo_humidity = (cur or {}).get("relative_humidity_2m")
+            temp_label = f"{round(meteo_temp)}°" if isinstance(meteo_temp, (int, float)) and math.isfinite(meteo_temp) else "--°"
+            humidity_label = f"{round(meteo_humidity)}%" if isinstance(meteo_humidity, (int, float)) and math.isfinite(meteo_humidity) else "--%"
+            aqi_label = str(state.air_quality) if state.air_quality is not None else "--"
+            draw_text(screen, f"Open-Meteo {temp_label}  |  Humidity {humidity_label}",
+                      fonts.get("table", fonts["tiny"]), GOLD, 60, 280)
+            meteo_font = fonts.get("table", fonts["tiny"])
+            meteo_width = meteo_font.render(
+                f"Open-Meteo {temp_label}  |  Humidity {humidity_label}", True, GOLD
+            ).get_width()
+            aqi_color = (GREEN if state.air_quality <= 50 else GOLD if state.air_quality <= 100 else RED) if state.air_quality is not None else TEXT_DIM
+            draw_text(screen, f"|  US AQI {aqi_label}", meteo_font, aqi_color, 60 + meteo_width + 10, 280)
         else:
             bootstrap_loading = (not weather_loaded_once) and (time.time() - started_at < 90)
             if bootstrap_loading:
@@ -2197,6 +2261,10 @@ def draw_screen(screen, state, fonts, tick):
                 draw_text(screen, "Forecast unavailable", fonts["small"], GOLD, 60, 132)
                 draw_text(screen, "Weather API offline", fonts["tiny"], TEXT_DIM, 60, 170)
 
+
+        if not sensor_enabled and not has_current:
+            aqi_label = str(state.air_quality) if state.air_quality is not None else "--"
+            draw_text(screen, f"US AQI {aqi_label}", fonts["tiny"], TEXT_DIM, 60, 280)
 
         # Keep the map centered on the screen, independent of the side panels.
         mw, mh = 820, 720
@@ -2212,33 +2280,48 @@ def draw_screen(screen, state, fonts, tick):
             map_center_x = (map_left + round(768 * screen.scale) // 2) / screen.scale
         draw_wind_widget(screen, state, fonts, map_center_x, my + mh + 50)
 
-        # 7-Day Forecast
-        for i in range(7):
-            ry = 140 + (i * 120)
-            _Draw.rect(screen, PANEL, (W-430, ry, 390, 110), border_radius=15)
-            if has_daily:
+        # 10-Day Forecast
+        forecast_x, forecast_y, row_h = W - 430, 140, 48
+        table_font = fonts.get("table", fonts["tiny"])
+        _Draw.rect(screen, PANEL, (forecast_x, forecast_y, 390, 34 + 10 * row_h), border_radius=15)
+        for label, dx in (("Day", 12), ("Weather", 94), ("High", 258), ("Low", 301), ("Rain", 348)):
+            draw_text(screen, label, table_font, TEXT_DIM, forecast_x + dx, forecast_y + 10)
+        for i in range(10):
+            ry = forecast_y + 34 + i * row_h
+            _Draw.line(screen, BG, (forecast_x + 8, ry), (forecast_x + 382, ry), 1)
+            row_has_daily = has_daily and all(
+                len(daily.get(key, [])) > i for key in
+                ("time", "weather_code", "temperature_2m_max", "temperature_2m_min", "precipitation_sum")
+            )
+            if row_has_daily:
                 dt = datetime.strptime(daily["time"][i], "%Y-%m-%d")
                 code = daily["weather_code"][i]
-                draw_weather_icon(screen, code, W-407, ry+55, 46, GOLD)
-                draw_text(screen, dt.strftime("%a").upper(), fonts["small"], TEXT_BRIGHT, W-372, ry+12)
+                draw_weather_icon(screen, code, forecast_x + 70, ry + row_h // 2, 30, GOLD)
                 desc = WMO_DESC.get(code, "")
-                draw_text(screen, desc, fonts["small"], ACCENT, W-372, ry+50)
                 hi, lo = _daily_temperatures(daily, i, state.nws_hilo)
-                draw_text(screen, f"{hi}°", fonts["medium"], TEXT_BRIGHT, W-178, ry+8)
-                draw_text(screen, f"{lo}°", fonts["small"],  TEXT_DIM,    W-178, ry+52)
-                precip_mm = daily["precipitation_sum"][i]
-                precip_in = precip_mm / 25.4
-                if precip_in > 0.01:
-                    draw_text(screen, f"~{precip_in:.2f}\"", fonts["small"], RAIN, W-45, ry+78, anchor="topright")
-                else:
-                    draw_text(screen, "Dry", fonts["small"], TEXT_DIM, W-45, ry+78, anchor="topright")
+                hi, lo = f"{hi}°", f"{lo}°"
+                precip_in = daily["precipitation_sum"][i] / 25.4
+                rain = f'{precip_in:.2f}"' if precip_in > 0.01 else "Dry"
             else:
                 dt = datetime.now() + _td(days=i)
-                draw_text(screen, dt.strftime("%a").upper(), fonts["small"], TEXT_BRIGHT, W-372, ry+12)
-                draw_text(screen, "No forecast", fonts["small"], TEXT_DIM, W-372, ry+50)
-                draw_text(screen, "--", fonts["medium"], TEXT_BRIGHT, W-178, ry+8)
-                draw_text(screen, "--", fonts["small"], TEXT_DIM, W-178, ry+52)
-                draw_text(screen, "N/A", fonts["small"], TEXT_DIM, W-45, ry+78, anchor="topright")
+                desc, hi, lo, rain = "No forecast", "--", "--", "N/A"
+            cy = ry + row_h // 2
+            draw_text(screen, dt.strftime("%a").upper(), table_font, TEXT_BRIGHT, forecast_x + 12, cy - 9, anchor="midleft")
+            draw_text(screen, dt.strftime("%b ") + str(dt.day), fonts.get("sensor", fonts["tiny"]),
+                      TEXT_DIM, forecast_x + 12, cy + 12, anchor="midleft")
+            desc_lines = desc.rsplit(" ", 1) if len(desc) > 16 and " " in desc else [desc]
+            for line, text in enumerate(desc_lines):
+                text_y = cy + (line - (len(desc_lines) - 1) / 2) * 22
+                draw_text(screen, text, table_font, ACCENT, forecast_x + 94, text_y, anchor="midleft")
+            draw_text(screen, hi, table_font, TEXT_BRIGHT, forecast_x + 280, cy, anchor="midright")
+            draw_text(screen, lo, table_font, TEXT_DIM, forecast_x + 325, cy, anchor="midright")
+            draw_text(screen, rain, table_font, RAIN if row_has_daily and precip_in > 0.01 else TEXT_DIM,
+                      forecast_x + 380, cy, anchor="midright")
+
+        if sensor_enabled:
+            sensor_y = forecast_y + 34 + 10 * row_h + 24
+            draw_sensor_widget(screen, state, fonts, forecast_x, sensor_y,
+                               w=390, h=_COL_Y_BOT - sensor_y)
 
         # Left-column dynamic layout — positions and heights computed by _left_column_layout()
         for _wkey, _wy, _wh in _left_column_layout():
@@ -2254,8 +2337,6 @@ def draw_screen(screen, state, fonts, tick):
                 draw_hourly_precip_widget(screen, state, fonts, _COL_WIDGET_X, _wy, w=_COL_W, h=_wh)
             elif _wkey == "POTOMAC":
                 draw_potomac_widget(screen, state, fonts, _COL_WIDGET_X, _wy, w=_COL_W, h=_wh)
-            elif _wkey == "LOCAL_SENSOR":
-                draw_sensor_widget(screen, state, fonts, _COL_WIDGET_X, _wy, w=_COL_W, h=_wh)
 
         show_banner = True
         if runtime_error_source == "WEATHER" and (not weather_loaded_once) and (time.time() - started_at < 90):
@@ -2347,6 +2428,12 @@ def _screen_redraw_due(state, now, minute_key, last_minute_key, last_bootstrap_l
     return redraw, bootstrap_loading
 
 
+def _sensor_update_due(state, now):
+    interval = 60 if state.sensor_reading is not None else 10
+    return (FEATURES["LOCAL_SENSOR"] and not state._sensor_running
+            and now - state.last_sensor_upd >= interval)
+
+
 def main():
     if sys.platform == "win32":
         os.environ.setdefault("SDL_WINDOWS_DPI_AWARENESS", "permonitorv2")
@@ -2361,11 +2448,13 @@ def main():
     bold_font_path = os.path.join(asset_dir, "LiberationSans-Bold.ttf")
     fonts = {
         "huge":   _RenderFont(bold_font_path, 160, screen.scale),
+        "current": _RenderFont(bold_font_path, 128, screen.scale),
         "large":  _RenderFont(bold_font_path, 65, screen.scale),
         "medium": _RenderFont(regular_font_path, 40, screen.scale),
         "small":  _RenderFont(regular_font_path, 30, screen.scale),
         "tiny":   _RenderFont(regular_font_path, 20, screen.scale),
         "sensor": _RenderFont(regular_font_path, 12, screen.scale),
+        "table":  _RenderFont(regular_font_path, 18, screen.scale),
     }
 
     state = AppState()
@@ -2389,7 +2478,7 @@ def main():
     _spawn("WEATHER", state.update_weather, clear_on_success=False)
     _spawn("QUOTES", state.update_quotes)
     if FEATURES["LOCAL_SENSOR"]:
-        state.last_sensor_upd = time.time()
+        state.last_sensor_upd = time.monotonic()
         _spawn("SENSOR", state.update_sensor)
     state.last_weather_upd = time.time()
     state.last_map_upd = time.time()
@@ -2429,8 +2518,9 @@ def main():
         if now - state.last_potomac_upd > 300 and not state._potomac_running and FEATURES["POTOMAC"]:
             state.last_potomac_upd = now
             _spawn("POTOMAC", state.update_potomac)
-        if now - state.last_sensor_upd > 60 and not state._sensor_running and FEATURES["LOCAL_SENSOR"]:
-            state.last_sensor_upd = now
+        sensor_now = time.monotonic()
+        if _sensor_update_due(state, sensor_now):
+            state.last_sensor_upd = sensor_now
             _spawn("SENSOR", state.update_sensor)
 
         minute_key = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
