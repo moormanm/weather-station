@@ -2212,7 +2212,7 @@ def draw_wind_widget(screen, state, fonts, cx, cy):
     screen.blit(ws, (cx - widget_w // 2, cy - wcy))
 
 
-def draw_tide_widget(screen, state, fonts, x, y, w=480, h=230):
+def draw_tide_widget(screen, state, fonts, x, y, w=480, h=230, military_time=False):
     """Tide sine-curve widget showing today's hi/lo predictions.
     x,y = top-left corner.  w×h = bounding box."""
     from datetime import date as _date
@@ -2261,7 +2261,7 @@ def draw_tide_widget(screen, state, fonts, x, y, w=480, h=230):
     for hr in range(0, 25, 6):
         gx = graph_x + int(hr / 24 * graph_w)
         pygame.draw.line(screen, BG, (gx, graph_y + 4), (gx, graph_y + graph_h - 22), 1)
-        label = f"{hr % 12 or 12}{'a' if hr < 12 else 'p'}"
+        label = f"{hr:02d}" if military_time else f"{hr % 12 or 12}{'a' if hr < 12 else 'p'}"
         draw_text(screen, label, fonts["tiny"], TEXT_DIM, gx, graph_y + graph_h - 20, anchor="midtop")
 
     # Build smooth polyline via cosine interpolation between all tide events
@@ -2300,7 +2300,7 @@ def draw_tide_widget(screen, state, fonts, x, y, w=480, h=230):
         hh, mm = int(t_hm.split(":")[0]), int(t_hm.split(":")[1])
         ampm   = "a" if hh < 12 else "p"
         h12    = hh % 12 or 12
-        t_fmt  = f"{h12}:{mm:02d}{ampm}"
+        t_fmt  = f"{hh:02d}:{mm:02d}" if military_time else f"{h12}:{mm:02d}{ampm}"
         lbl    = f"{'H' if is_high else 'L'} {t['v']:.1f}ft {t_fmt}"
         offset_y = -14 if is_high else 8
         draw_text(screen, lbl, fonts["tiny"], color, px, py + offset_y, anchor="center")
@@ -2311,7 +2311,7 @@ def draw_tide_widget(screen, state, fonts, x, y, w=480, h=230):
     pygame.draw.line(screen, GOLD, (nx, graph_y + 4), (nx, graph_y + graph_h - 22), 2)
 
 
-def draw_osv_widget(screen, state, fonts, x, y, w=480):
+def draw_osv_widget(screen, state, fonts, x, y, w=480, military_time=False):
     """Off-Street Vehicle count widget for Assateague Island beach.
     x,y = top-left corner."""
     draw_text(screen, "Assateague OSV Count", fonts["tiny"], TEXT_DIM, x, y + 4)
@@ -2349,7 +2349,7 @@ def draw_osv_widget(screen, state, fonts, x, y, w=480):
 
     # Reported-at timestamp
     if reported:
-        ts_str = reported.strftime("%-I:%M %p")
+        ts_str = reported.strftime("%H:%M" if military_time else "%-I:%M %p")
         draw_text(screen, f"as of {ts_str}", fonts["tiny"], TEXT_DIM, x + w, bar_y + bar_h + 8, anchor="topright")
 
 
@@ -2489,7 +2489,7 @@ def _left_column_layout():
     return result
 
 
-def draw_suntime(screen, state, fonts, x, y):
+def draw_suntime(screen, state, fonts, x, y, military_time=False):
     """Sunrise / sunset two-line display.  x,y = top-left; occupies ~52 px tall."""
     daily    = (state.weather or {}).get("daily", {})
     sunrises = daily.get("sunrise", [])
@@ -2497,8 +2497,9 @@ def draw_suntime(screen, state, fonts, x, y):
     if not sunrises or not sunsets:
         return
     try:
-        rise = datetime.strptime(sunrises[0], "%Y-%m-%dT%H:%M").strftime("%-I:%M %p")
-        setr = datetime.strptime(sunsets[0],  "%Y-%m-%dT%H:%M").strftime("%-I:%M %p")
+        time_format = "%H:%M" if military_time else "%-I:%M %p"
+        rise = datetime.strptime(sunrises[0], "%Y-%m-%dT%H:%M").strftime(time_format)
+        setr = datetime.strptime(sunsets[0],  "%Y-%m-%dT%H:%M").strftime(time_format)
     except Exception:
         return
     draw_text(screen, "Sun up",            fonts["tiny"],  TEXT_DIM, x,       y + 2)
@@ -2525,7 +2526,7 @@ def _hourly_series(hourly, key, n=8):
     return s_times[:m], s_vals[:m]
 
 
-def draw_hourly_widget(screen, state, fonts, x, y, w=440, h=200):
+def draw_hourly_widget(screen, state, fonts, x, y, w=440, h=200, military_time=False):
     """8-hour temperature chart with Open-Meteo (cyan) and NWS (gold) overlaid."""
     TITLE_H = 24
     PAD_L = 10
@@ -2636,7 +2637,8 @@ def draw_hourly_widget(screen, state, fonts, x, y, w=440, h=200):
         hr = int(t_str[11:13])
         ampm = "a" if hr < 12 else "p"
         h12 = hr % 12 or 12
-        draw_text(screen, f"{h12}{ampm}", fonts["tiny"], TEXT_DIM, _cx(i), hour_y, anchor="midtop")
+        label = f"{hr:02d}" if military_time else f"{h12}{ampm}"
+        draw_text(screen, label, fonts["tiny"], TEXT_DIM, _cx(i), hour_y, anchor="midtop")
 
     if show_alt:
         legend_x = x + 300
@@ -2648,7 +2650,7 @@ def draw_hourly_widget(screen, state, fonts, x, y, w=440, h=200):
         draw_text(screen, "NWS", fonts["tiny"], TEXT_DIM, legend_x + 22, legend_y + legend_gap, anchor="topleft")
 
 
-def draw_hourly_precip_widget(screen, state, fonts, x, y, w=440, h=200):
+def draw_hourly_precip_widget(screen, state, fonts, x, y, w=440, h=200, military_time=False):
     """8-hour precipitation chance chart with Open-Meteo (cyan) and NWS (gold) overlaid."""
     TITLE_H = 24
     PAD_L = 10
@@ -2742,7 +2744,8 @@ def draw_hourly_precip_widget(screen, state, fonts, x, y, w=440, h=200):
         hr = int(s_times[i][11:13])
         ampm = "a" if hr < 12 else "p"
         h12 = hr % 12 or 12
-        draw_text(screen, f"{h12}{ampm}", fonts["tiny"], TEXT_DIM,
+        label = f"{hr:02d}" if military_time else f"{h12}{ampm}"
+        draw_text(screen, label, fonts["tiny"], TEXT_DIM,
                   chart_x + int(i * slot_w), hour_y, anchor="midtop")
 
     if show_alt:
@@ -2924,15 +2927,15 @@ def draw_screen(screen, state, fonts, tick, train_ui):
         # Left-column dynamic layout — positions and heights computed by _left_column_layout()
         for _wkey, _wy, _wh in _left_column_layout():
             if _wkey == "SUNTIME":
-                draw_suntime(screen, state, fonts, _COL_X, _wy)
+                draw_suntime(screen, state, fonts, _COL_X, _wy, military_time=train_ui["military_time"])
             elif _wkey == "OSV_TIDES":
-                draw_tide_widget(screen, state, fonts, _COL_WIDGET_X, _wy, w=_COL_W, h=_wh)
+                draw_tide_widget(screen, state, fonts, _COL_WIDGET_X, _wy, w=_COL_W, h=_wh, military_time=train_ui["military_time"])
             elif _wkey == "OSV_COUNT":
-                draw_osv_widget(screen, state, fonts, _COL_WIDGET_X, _wy, w=_COL_W)
+                draw_osv_widget(screen, state, fonts, _COL_WIDGET_X, _wy, w=_COL_W, military_time=train_ui["military_time"])
             elif _wkey == "HOURLY_FORECAST":
-                draw_hourly_widget(screen, state, fonts, _COL_WIDGET_X, _wy, w=_COL_W, h=_wh)
+                draw_hourly_widget(screen, state, fonts, _COL_WIDGET_X, _wy, w=_COL_W, h=_wh, military_time=train_ui["military_time"])
             elif _wkey == "HOURLY_PRECIP":
-                draw_hourly_precip_widget(screen, state, fonts, _COL_WIDGET_X, _wy, w=_COL_W, h=_wh)
+                draw_hourly_precip_widget(screen, state, fonts, _COL_WIDGET_X, _wy, w=_COL_W, h=_wh, military_time=train_ui["military_time"])
             elif _wkey == "POTOMAC":
                 draw_potomac_widget(screen, state, fonts, _COL_WIDGET_X, _wy, w=_COL_W, h=_wh)
             elif _wkey == "NFLSTATS":
