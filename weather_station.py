@@ -1689,6 +1689,8 @@ def draw_map(screen, state, fonts, mx, my, mw, mh, train_ui):
         pygame.draw.circle(tile_surf, TEXT_BRIGHT, (station_x, station_y), 4, 1)
 
     for train in state.train_positions:
+        if not _train_is_visible(train, train_ui):
+            continue
         train_xw, train_yw = _world_px(train["lat"], train["lon"], zoom)
         train_x = int(round(map_cx + train_xw - map_world_x))
         train_y = int(round(map_cy + train_yw - map_world_y))
@@ -1764,9 +1766,24 @@ def draw_map(screen, state, fonts, mx, my, mw, mh, train_ui):
 def _draw_map_zoom_controls(screen, state, fonts, train_ui, mx, my, mw):
     minus = pygame.Rect(mx + mw - 152, my + 12, 38, 38)
     plus = pygame.Rect(mx + mw - 50, my + 12, 38, 38)
+    reset_width = fonts["compact"].size("RESET")[0] + 20
+    reset = pygame.Rect(minus.left - reset_width - 10, minus.top, reset_width, minus.height)
     train_ui["zoom_controls"] = (minus, plus)
+    train_ui["map_reset_control"] = reset
     background = pygame.Rect(minus.left, minus.top, plus.right - minus.left, minus.height)
     pygame.draw.rect(screen, PANEL, background, border_radius=6)
+    is_default = (
+        state.map_target_zoom == MAP_ZOOM
+        and state.map_target_center == (MAP_LAT, MAP_LONG)
+    )
+    pygame.draw.rect(screen, PANEL, reset, border_radius=6)
+    pygame.draw.rect(
+        screen, (48, 64, 82) if is_default else GREEN, reset, 1, border_radius=6
+    )
+    draw_text(
+        screen, "RESET", fonts["compact"], TEXT_DIM if is_default else TEXT_BRIGHT,
+        reset.centerx, reset.centery, anchor="center",
+    )
     for rect, label, enabled in (
         (minus, "-", state.map_target_zoom > MAP_MIN_ZOOM),
         (plus, "+", state.map_target_zoom < MAP_MAX_ZOOM),
@@ -1781,7 +1798,48 @@ def _draw_map_zoom_controls(screen, state, fonts, train_ui, mx, my, mw):
                   fonts["compact"], TEXT_BRIGHT, background.centerx, background.bottom + 5, anchor="midtop")
 
 
+def _train_operator(train):
+    if train.get("source") == "Maryland MTA GTFS Realtime":
+        return "MARC"
+    raw = train.get("raw")
+    return str(raw.get("railroad") or "").strip().upper() if isinstance(raw, dict) else ""
+
+
+def _train_is_visible(train, train_ui):
+    return train_ui["operator_visibility"].get(_train_operator(train), True)
+
+
+def _draw_train_filter_controls(screen, fonts, train_ui, mx, my):
+    controls = {}
+    for operator, label, width, offset in (
+        ("MARC", "MARC", 104, 12),
+        ("AMTRAK", "AMTRAK", 124, 124),
+    ):
+        rect = pygame.Rect(mx + offset, my + 12, width, 38)
+        enabled = train_ui["operator_visibility"][operator]
+        controls[operator] = rect
+        pygame.draw.rect(screen, PANEL, rect, border_radius=6)
+        pygame.draw.rect(
+            screen, GREEN if enabled else (48, 64, 82), rect, 1, border_radius=6
+        )
+        draw_text(
+            screen, f"{label}: {'ON' if enabled else 'OFF'}", fonts["compact"],
+            TEXT_BRIGHT if enabled else TEXT_DIM, rect.centerx, rect.centery,
+            anchor="center",
+        )
+    train_ui["operator_controls"] = controls
+
+
 def _handle_map_zoom_event(event, state, train_ui):
+    clock_control = train_ui.get("clock_control")
+    if (
+        clock_control
+        and event.type == pygame.MOUSEBUTTONDOWN
+        and event.button == 1
+        and clock_control.collidepoint(event.pos)
+    ):
+        train_ui["military_time"] = not train_ui["military_time"]
+        return True
     if train_ui["selected"]:
         return False
     change = 0
@@ -1797,6 +1855,20 @@ def _handle_map_zoom_event(event, state, train_ui):
             change = event.y
             anchor = pos
     elif event.type == pygame.MOUSEBUTTONDOWN and event.button in (1, 3):
+        for operator, rect in train_ui.get("operator_controls", {}).items():
+            if rect.collidepoint(event.pos):
+                if event.button == 1:
+                    enabled = not train_ui["operator_visibility"][operator]
+                    train_ui["operator_visibility"][operator] = enabled
+                return True
+        reset = train_ui.get("map_reset_control")
+        if reset and reset.collidepoint(event.pos):
+            if event.button == 1:
+                with state.lock:
+                    state.map_target_center = (MAP_LAT, MAP_LONG)
+                    state.map_target_zoom = MAP_ZOOM
+                    state.last_map_upd = 0
+            return True
         controls = train_ui.get("zoom_controls")
         if controls and controls[0].union(controls[1]).collidepoint(event.pos):
             if event.button == 1:
@@ -1896,6 +1968,7 @@ def draw_train_panel(screen, state, fonts, train_ui, x=1480, y=130, w=380, h=820
     nearby = [
         (train, _distance_miles((MAP_LAT, MAP_LONG), (train["lat"], train["lon"])))
         for train in state.train_positions
+        if _train_is_visible(train, train_ui)
     ]
     nearby = sorted(
         ((train, miles) for train, miles in nearby if miles <= 200),
@@ -2794,9 +2867,24 @@ def draw_screen(screen, state, fonts, tick, train_ui):
         date_display = now_local.strftime("%A, %B %-d, %Y")
         tz_abbrev = now_local.tzname() or "UNKNOWN"
         draw_text(screen, date_display, fonts["small"], TEXT_DIM, W // 2, 52, anchor="midtop")
+        clock_format = "%H:%M" if train_ui["military_time"] else (
+            "%-I:%M %p" if now_local.hour >= 12 else "%I:%M %p"
+        )
         draw_text(
-            screen, now_local.strftime("%-I:%M %p" if now_local.hour >= 12 else "%I:%M %p"), fonts["medium"],
+            screen, now_local.strftime(clock_format), fonts["medium"],
             TEXT_DIM, W - 60, 40, anchor="topright",
+        )
+        clock_control = pygame.Rect(W - 126, 40 + fonts["medium"].get_linesize() + 12, 66, 30)
+        train_ui["clock_control"] = clock_control
+        pygame.draw.rect(screen, PANEL, clock_control, border_radius=6)
+        pygame.draw.rect(
+            screen, GREEN if train_ui["military_time"] else (48, 64, 82),
+            clock_control, 1, border_radius=6,
+        )
+        draw_text(
+            screen, "24H" if train_ui["military_time"] else "12H",
+            fonts["tiny"], TEXT_BRIGHT, clock_control.centerx, clock_control.centery,
+            anchor="center",
         )
 
         cur = (state.weather or {}).get("current")
@@ -2825,6 +2913,7 @@ def draw_screen(screen, state, fonts, tick, train_ui):
         mx, my = 560, 130
         mw, mh = MAP_SURFACE_W, MAP_SURFACE_H
         draw_map(screen, state, fonts, mx, my, mw, mh, train_ui)
+        _draw_train_filter_controls(screen, fonts, train_ui, mx, my)
         _draw_map_zoom_controls(screen, state, fonts, train_ui, mx, my, mw)
         draw_train_panel(screen, state, fonts, train_ui)
 
@@ -2902,7 +2991,11 @@ def main():
     }
 
     state = AppState()
-    train_ui = {"targets": [], "selected": None, "scroll": 0}
+    train_ui = {
+        "targets": [], "selected": None, "scroll": 0,
+        "operator_visibility": {"MARC": True, "AMTRAK": True},
+        "military_time": False,
+    }
     repo_dir = os.path.dirname(os.path.abspath(__file__))
     next_self_update_check = time.time() + SELF_UPDATE_INTERVAL_S
 
