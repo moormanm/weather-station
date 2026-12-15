@@ -2795,7 +2795,7 @@ def draw_screen(screen, state, fonts, tick, train_ui):
         tz_abbrev = now_local.tzname() or "UNKNOWN"
         draw_text(screen, date_display, fonts["small"], TEXT_DIM, W // 2, 52, anchor="midtop")
         draw_text(
-            screen, datetime.now().strftime("%I:%M %p"), fonts["medium"],
+            screen, now_local.strftime("%-I:%M %p" if now_local.hour >= 12 else "%I:%M %p"), fonts["medium"],
             TEXT_DIM, W - 60, 40, anchor="topright",
         )
 

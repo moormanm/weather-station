@@ -3,6 +3,7 @@ import os
 import tempfile
 import time
 import unittest
+from datetime import datetime
 from unittest.mock import patch
 
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
@@ -48,6 +49,19 @@ class WeatherDisplayTests(unittest.TestCase):
                 state.weather = {"current": {"temperature_2m": 70, "weather_code": 0, "apparent_temperature": value}}
                 with patch.object(ws, "draw_text", wraps=ws.draw_text) as draw:
                     ws.draw_screen(self.screen, state, self.fonts, 0, ui)
+                self.assertIn(expected, [call.args[1] for call in draw.call_args_list])
+
+    def test_clock_padding_for_am_and_pm(self):
+        state = ws.AppState()
+        state.motd_last_cycle = time.time()
+        ui = {"targets": [], "selected": None, "scroll": 0}
+        for hour, expected in ((0, "12:30 AM"), (6, "06:30 AM"),
+                               (12, "12:30 PM"), (18, "6:30 PM"), (23, "11:30 PM")):
+            with self.subTest(hour=hour), \
+                    patch.object(ws, "datetime", wraps=datetime) as mock_datetime, \
+                    patch.object(ws, "draw_text", wraps=ws.draw_text) as draw:
+                mock_datetime.now.return_value = datetime(2026, 12, 14, hour, 30)
+                ws.draw_screen(self.screen, state, self.fonts, 0, ui)
                 self.assertIn(expected, [call.args[1] for call in draw.call_args_list])
 
 
