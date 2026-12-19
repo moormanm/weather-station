@@ -21,7 +21,7 @@ import io
 import copy
 import sqlite3
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta
 
 
 from configparser import ConfigParser
@@ -59,7 +59,8 @@ def _apply_deployment_settings(local_config):
         if not merged.get("LOCATION", "NAME").strip():
             raise ValueError("LOCATION NAME must not be empty.")
         for key in ("OSV_COUNT", "OSV_TIDES", "COORDINATE_TIDES", "HOURLY_FORECAST",
-                    "HOURLY_PRECIP", "ALT_PREDICTIONS", "SUNTIME", "POTOMAC"):
+                    "HOURLY_PRECIP", "ALT_PREDICTIONS", "SUNTIME", "POTOMAC",
+                    "PRESSURE", "LOCAL_DAY_NIGHT", "GLOBAL_DAY_NIGHT"):
             merged.getboolean("FEATURES", key, fallback=False)
         if merged.getint("GENERAL", "SELF_UPDATE_INTERVAL_S", fallback=21600) <= 0:
             raise ValueError("SELF_UPDATE_INTERVAL_S must be greater than zero.")
@@ -103,6 +104,9 @@ FEATURES = {
     "SUNTIME":         config.getboolean("FEATURES", "SUNTIME",         fallback=True),
     "POTOMAC":         config.getboolean("FEATURES", "POTOMAC",         fallback=False),
     "LOCAL_SENSOR":    bool(SENSOR_URL),
+    "PRESSURE":        config.getboolean("FEATURES", "PRESSURE",        fallback=True),
+    "LOCAL_DAY_NIGHT": config.getboolean("FEATURES", "LOCAL_DAY_NIGHT", fallback=True),
+    "GLOBAL_DAY_NIGHT": config.getboolean("FEATURES", "GLOBAL_DAY_NIGHT", fallback=True),
 }
 
 SCREEN_W, SCREEN_H = 1920, 1080  # Logical layout size, not the display resolution.
@@ -165,6 +169,7 @@ os.makedirs(TILE_CACHE_DIR, exist_ok=True)
 # ── Colors ────────────────────────────────────────────────────────────────────
 BG, PANEL = (10, 14, 26), (18, 24, 42)
 ACCENT, GOLD, RAIN = (64, 196, 255), (255, 200, 80), (60, 140, 255)
+RAIN_PROB_COLOR = (170, 210, 255)
 TEMP_NEUTRAL = (200, 200, 210)
 TEXT_DIM, TEXT_BRIGHT = (110, 130, 170), (255, 255, 255)
 GREEN, RED = (60, 220, 100), (220, 70, 70)
@@ -516,8 +521,15 @@ def _resolve_nws_endpoints():
 
 
 def _fetch_nws_hilo(forecast_url, stations_url):
-    """Return daily highs and lows from NWS forecasts and observations."""
+    """Return NWS daily highs/lows and current observation values."""
     hilo = {}
+    current_obs_temp_f = None
+    current_obs_rh = None
+    current_pressure_inhg = None
+    pressure_trend_3h = None
+    latest_obs_dt = None
+    pressure_history = []
+
     try:
         # NWS 7-day forecast for days 1+
         raw = _cached_fetch(forecast_url, _TTL_NWS_FORECAST, timeout=15, retries=2)
@@ -542,21 +554,58 @@ def _fetch_nws_hilo(forecast_url, stations_url):
         print(f"NWS forecast fetch error: {e}")
 
     try:
-        # Today's observed high from nearest NWS observation station
+        latest_url = stations_url.split("?", 1)[0].rstrip("/") + "/latest?require_qc=true"
+        latest_raw = _cached_fetch(latest_url, _TTL_NWS_OBS_LIST, timeout=15, retries=2)
+        if latest_raw and latest_raw != "RATE_LIMITED":
+            latest_props = _json_or_raise(
+                latest_raw, f"NWS latest observation ({latest_url})"
+            ).get("properties", {})
+            temperature = latest_props.get("temperature") or {}
+            if temperature.get("value") is not None:
+                current_obs_temp_f = float(temperature["value"]) * 9 / 5 + 32
+            humidity = latest_props.get("relativeHumidity") or {}
+            if humidity.get("value") is not None:
+                current_obs_rh = float(humidity["value"])
+            pressure = latest_props.get("seaLevelPressure") or {}
+            if pressure.get("value") is not None:
+                current_pressure_inhg = float(pressure["value"]) / 3386.389
+            timestamp = latest_props.get("timestamp")
+            if timestamp:
+                latest_obs_dt = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+    except Exception as e:
+        print(f"NWS latest observation fetch error: {e}")
+
+    try:
+        # Today's observed high and pressure history from the nearest NWS station
         raw = _cached_fetch(stations_url, _TTL_NWS_OBS_LIST, timeout=15, retries=2)
         if raw and raw != "RATE_LIMITED":
             obs = _json_or_raise(raw, f"NWS station observations ({stations_url})")["features"]
             today = datetime.now().strftime("%Y-%m-%d")
             today_temps = []
+            newest_temp_f = None
+            newest_ts = None
             for o in obs:
                 props = o.get("properties", {})
                 ts = props.get("timestamp")
+                if not ts:
+                    continue
+                try:
+                    ts_dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                except Exception:
+                    continue
                 t_obj = props.get("temperature") or {}
                 t_c = t_obj.get("value")
                 if ts and t_c is not None:
                     t_f = t_c * 9 / 5 + 32
                     if ts[:10] == today:
                         today_temps.append(t_f)
+                    if newest_ts is None or ts_dt > newest_ts:
+                        newest_ts = ts_dt
+                        newest_temp_f = t_f
+                p_obj = props.get("seaLevelPressure") or {}
+                p_pa = p_obj.get("value")
+                if p_pa is not None:
+                    pressure_history.append((ts_dt, float(p_pa) / 3386.389))
 
             if today_temps:
                 obs_hi = round(max(today_temps))
@@ -565,10 +614,83 @@ def _fetch_nws_hilo(forecast_url, stations_url):
                 forecast_hi = existing[0]
                 hi = max(obs_hi, forecast_hi) if forecast_hi is not None else obs_hi
                 hilo[today] = (hi, existing[1])
+            if current_obs_temp_f is None:
+                current_obs_temp_f = newest_temp_f
+            pressure_history.sort(key=lambda item: item[0])
+            if pressure_history and current_pressure_inhg is None:
+                newest_pressure_dt, current_pressure_inhg = pressure_history[-1]
+                if latest_obs_dt is None:
+                    latest_obs_dt = newest_pressure_dt
     except Exception as e:
         print(f"NWS observation fetch error: {e}")
 
-    return hilo
+    if current_pressure_inhg is not None and pressure_history:
+        if latest_obs_dt is None:
+            latest_obs_dt = pressure_history[-1][0]
+        latest_ts = latest_obs_dt.timestamp()
+        target_ts = latest_ts - 3 * 3600
+        prior_items = [item for item in pressure_history if item[0].timestamp() < latest_ts]
+        if prior_items:
+            before = None
+            after = None
+            for item in prior_items:
+                item_ts = item[0].timestamp()
+                if item_ts <= target_ts:
+                    before = item
+                elif after is None:
+                    after = item
+                    break
+            target_pressure = None
+            if before is not None and after is not None:
+                t0, p0 = before[0].timestamp(), before[1]
+                t1, p1 = after[0].timestamp(), after[1]
+                if t1 > t0:
+                    frac = (target_ts - t0) / (t1 - t0)
+                    target_pressure = p0 + frac * (p1 - p0)
+            elif before is not None and (target_ts - before[0].timestamp()) <= 6 * 3600:
+                target_pressure = before[1]
+            else:
+                nearest = min(prior_items, key=lambda item: abs(item[0].timestamp() - target_ts))
+                if abs(nearest[0].timestamp() - target_ts) <= 6 * 3600:
+                    target_pressure = nearest[1]
+            if target_pressure is not None:
+                pressure_trend_3h = current_pressure_inhg - target_pressure
+
+    return (hilo, current_obs_temp_f, current_obs_rh,
+            current_pressure_inhg, pressure_trend_3h)
+
+
+def _open_meteo_pressure(data):
+    """Return sea-level pressure and its 3-hour change in inHg."""
+    current = data.get("current") or {}
+    pressure = current.get("pressure_msl")
+    if (isinstance(pressure, bool) or not isinstance(pressure, (int, float))
+            or not math.isfinite(pressure) or pressure <= 0):
+        return None, None
+    value = pressure / 33.86389
+    try:
+        target = datetime.fromisoformat(current["time"]) - timedelta(hours=3)
+        hourly = data.get("hourly") or {}
+        samples = []
+        for timestamp, reading in zip(hourly.get("time", []), hourly.get("pressure_msl", [])):
+            if (isinstance(reading, bool) or not isinstance(reading, (int, float))
+                    or not math.isfinite(reading) or reading <= 0):
+                continue
+            samples.append((datetime.fromisoformat(timestamp), reading))
+        before = max((item for item in samples if item[0] <= target), default=None)
+        after = min((item for item in samples if item[0] >= target), default=None)
+        if before is None or after is None:
+            return value, None
+        left = (target - before[0]).total_seconds()
+        right = (after[0] - target).total_seconds()
+        if left > 3600 or right > 3600:
+            return value, None
+        previous = before[1] if left + right == 0 else (
+            before[1] + (after[1] - before[1]) * left / (left + right)
+        )
+        return value, (pressure - previous) / 33.86389
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return value, None
 
 
 def _fetch_nws_hourly(forecast_url):
@@ -655,9 +777,16 @@ class AppState:
         self.nws_hilo = {}              # {date_str: (hi_f, lo_f)} from NWS observed+forecast
         self.nws_hourly_precip = None   # NWS hourly POP data mapped to open-meteo style hourly keys
         self.nws_hourly_temp = None     # NWS hourly temp data mapped to open-meteo style hourly keys
+        self.obs_temp_f = None
+        self.obs_rh = None
+        self.obs_pressure_inhg = None
+        self.pressure_trend_3h = None
+        self.pressure_source = None
         self.map_tiles = {}
         self.map_label_tiles = {}
         self.radar_tiles = {}
+        self.global_map_tiles = {}
+        self.global_map_label_tiles = {}
         self.last_weather_upd = 0
         self.last_map_upd = 0
         self.backoff_until = 0
@@ -838,17 +967,18 @@ class AppState:
     def _do_update_weather(self):
         if time.time() < self.backoff_until:
             return
+        nws_error = None
         try:
             forecast_url, stations_url, timezone = _resolve_nws_endpoints()
         except Exception as e:
-            self.set_runtime_error("WEATHER", f"NWS endpoint resolve failed: {e}")
-            self.last_weather_upd = 0
-            return
+            forecast_url, stations_url, timezone = None, None, "auto"
+            nws_error = e
+            print(f"NWS endpoint resolve failed: {e}")
         url = (f"https://api.open-meteo.com/v1/forecast?latitude={LATITUDE}&longitude={LONGITUDE}"
                f"&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,sunrise,sunset"
-               f"&hourly=temperature_2m,relative_humidity_2m,precipitation_probability"
-               f"&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m,wind_direction_10m"
-               f"&temperature_unit=fahrenheit&timezone={timezone}&forecast_days=10")
+               f"&hourly=temperature_2m,relative_humidity_2m,precipitation_probability,pressure_msl"
+               f"&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m,wind_direction_10m,pressure_msl"
+               f"&temperature_unit=fahrenheit&timezone={timezone}&forecast_days=10&past_hours=4")
         raw = _cached_fetch(url, _TTL_OPEN_METEO, timeout=20, retries=3, retry_delay=2.0)
         if raw == "RATE_LIMITED":
             self.backoff_until = time.time() + 1800
@@ -864,18 +994,30 @@ class AppState:
                 self.last_weather_upd = time.time()
                 return
 
-            nws_error = None
             nws_hilo = None
             nws_hourly = None
+            obs_temp_f = None
+            obs_rh = None
+            obs_pressure_inhg = None
+            pressure_trend_3h = None
             try:
-                nws_hilo = _fetch_nws_hilo(forecast_url, stations_url)
-                # These two series only feed the ALT_PREDICTIONS overlay, so
-                # there is nothing to fetch when that overlay is turned off.
-                if FEATURES.get("ALT_PREDICTIONS", False):
-                    nws_hourly, _ = _fetch_nws_hourly(forecast_url)
+                if forecast_url and stations_url:
+                    (nws_hilo, obs_temp_f, obs_rh,
+                     obs_pressure_inhg, pressure_trend_3h) = _fetch_nws_hilo(
+                        forecast_url, stations_url
+                    )
+                    # These series only feed the ALT_PREDICTIONS overlay.
+                    if FEATURES.get("ALT_PREDICTIONS", False):
+                        nws_hourly, _ = _fetch_nws_hourly(forecast_url)
             except Exception as e:
                 nws_error = e
                 print(f"NWS supplemental data unavailable: {e}")
+
+            pressure_source = "NWS" if obs_pressure_inhg is not None else None
+            if obs_pressure_inhg is None:
+                obs_pressure_inhg, pressure_trend_3h = _open_meteo_pressure(data)
+                if obs_pressure_inhg is not None:
+                    pressure_source = "Open-Meteo"
 
             # Open-Meteo is the primary source and it parsed fine, so publish it
             # even when the NWS extras failed; a transient NWS blip used to throw
@@ -884,6 +1026,11 @@ class AppState:
                 self.weather = data
                 if nws_hilo is not None:
                     self.nws_hilo = nws_hilo
+                self.obs_temp_f = obs_temp_f
+                self.obs_rh = obs_rh
+                self.obs_pressure_inhg = obs_pressure_inhg
+                self.pressure_trend_3h = pressure_trend_3h
+                self.pressure_source = pressure_source
                 if nws_hourly is not None:
                     self.nws_hourly_precip, self.nws_hourly_temp = nws_hourly
                     self.nws_hourly_source = "NWS"
@@ -996,6 +1143,40 @@ class AppState:
             self.map_label_tiles = new_label_tiles
             self.radar_tiles = new_radar_tiles
             self.last_map_upd = time.time()
+            self.screen_dirty = True
+            global_tiles = self.global_map_tiles.copy()
+            global_labels = self.global_map_label_tiles.copy()
+
+        if FEATURES["GLOBAL_DAY_NIGHT"]:
+            for gy in range(2):
+                for gx in range(2):
+                    for service, tiles in (
+                        ("World_Imagery", global_tiles),
+                        ("Reference/World_Boundaries_and_Places", global_labels),
+                    ):
+                        url = f"https://server.arcgisonline.com/ArcGIS/rest/services/{service}/MapServer/tile/1/{gy}/{gx}"
+                        fname = os.path.join(TILE_CACHE_DIR, hashlib.md5(url.encode()).hexdigest() + ".png")
+                        data = None
+                        try:
+                            if os.path.exists(fname):
+                                with open(fname, "rb") as f:
+                                    data = f.read()
+                            if data and not data.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")):
+                                data = None
+                            if not data:
+                                fetched = safe_fetch(url, timeout=8)
+                                if isinstance(fetched, bytes) and fetched.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")):
+                                    data = fetched
+                                    with open(fname, "wb") as f:
+                                        f.write(data)
+                        except OSError as e:
+                            print(f"Global map cache error: {e}")
+                        if data:
+                            tiles[(gx, gy)] = data
+            with self.lock:
+                self.global_map_tiles = global_tiles
+                self.global_map_label_tiles = global_labels
+                self.screen_dirty = True
 
     # ── Quotes ────────────────────────────────────────────────────────────────
     def update_quotes(self):
@@ -1355,6 +1536,84 @@ def _maybe_self_update_and_restart(repo_dir):
         return False
 
 
+def _sun_subpoint_utc(dt_utc):
+    """Approximate the subsolar latitude and longitude for a UTC datetime."""
+    n = dt_utc.timetuple().tm_yday
+    hour = dt_utc.hour + dt_utc.minute / 60.0 + dt_utc.second / 3600.0
+    gamma = 2.0 * math.pi / 365.0 * (n - 1 + (hour - 12.0) / 24.0)
+    decl = (
+        0.006918
+        - 0.399912 * math.cos(gamma)
+        + 0.070257 * math.sin(gamma)
+        - 0.006758 * math.cos(2 * gamma)
+        + 0.000907 * math.sin(2 * gamma)
+        - 0.002697 * math.cos(3 * gamma)
+        + 0.00148 * math.sin(3 * gamma)
+    )
+    equation_of_time = 229.18 * (
+        0.000075
+        + 0.001868 * math.cos(gamma)
+        - 0.032077 * math.sin(gamma)
+        - 0.014615 * math.cos(2 * gamma)
+        - 0.040849 * math.sin(2 * gamma)
+    )
+    subsolar_lon = (720.0 - hour * 60.0 - equation_of_time) / 4.0
+    while subsolar_lon > 180:
+        subsolar_lon -= 360
+    while subsolar_lon < -180:
+        subsolar_lon += 360
+    return math.degrees(decl), subsolar_lon
+
+
+def draw_day_night_overlay(tile_surf, map_world_x, map_world_y, n, size=768):
+    """Draw cached astronomical day/night shading over the local map."""
+    if isinstance(tile_surf, _RenderSurface):
+        surface = tile_surf.surface
+        scale = tile_surf.scale
+        size = surface.get_width()
+        map_world_x *= scale
+        map_world_y *= scale
+        world_w = n * 256.0 * scale
+    else:
+        surface = tile_surf
+        scale = 1
+        world_w = n * 256.0
+
+    now = datetime.utcnow()
+    cache_key = (int(now.timestamp() // 300), round(map_world_x, 2),
+                 round(map_world_y, 2), size)
+    cached = getattr(draw_day_night_overlay, "_cache", None)
+    if cached and cached[0] == cache_key:
+        surface.blit(cached[1], (0, 0))
+        return
+
+    sun_lat, sun_lon = _sun_subpoint_utc(now)
+    decl = math.radians(sun_lat)
+    shade = pygame.Surface((size, size), pygame.SRCALPHA)
+    shade.fill((255, 248, 225, 38))
+    step = max(3, round(12 * scale))
+
+    for yy in range(0, size, step):
+        world_y = map_world_y - size / 2.0 + yy + step / 2.0
+        merc_y = max(0.0, min(world_w, world_y))
+        ynorm = 1.0 - 2.0 * merc_y / world_w
+        lat = math.degrees(math.atan(math.sinh(math.pi * ynorm)))
+        latr = math.radians(lat)
+        for xx in range(0, size, step):
+            world_x = map_world_x - size / 2.0 + xx + step / 2.0
+            lon = ((world_x % world_w) / world_w) * 360.0 - 180.0
+            dlon = math.radians(lon - sun_lon)
+            illum = (
+                math.sin(latr) * math.sin(decl)
+                + math.cos(latr) * math.cos(decl) * math.cos(dlon)
+            )
+            if illum < 0:
+                pygame.draw.rect(shade, (8, 14, 30, 80), (xx, yy, step, step))
+
+    surface.blit(shade, (0, 0))
+    draw_day_night_overlay._cache = (cache_key, shade)
+
+
 def draw_map(screen, state, fonts, mx, my, mw, mh):
     """Draw the map centered on MAP_LAT/MAP_LONG and the weather marker at LATITUDE/LONGITUDE."""
     if not state.map_tiles:
@@ -1412,6 +1671,9 @@ def draw_map(screen, state, fonts, mx, my, mw, mh):
             tile_surf.blit(labels, tile_position(dx, dy))
         except Exception as e:
             print(f"Map label draw error: {e}")
+
+    if FEATURES["LOCAL_DAY_NIGHT"]:
+        draw_day_night_overlay(tile_surf, map_world_x, map_world_y, n)
 
     # ------------------------------------------------------------------
     # WEATHER LOCATION -- LATITUDE/LONGITUDE ONLY
@@ -1536,6 +1798,34 @@ def draw_wind_widget(screen, state, fonts, cx, cy):
         screen.surface.blit(ws.surface, (target_x - center_x, target_y - center_y))
     else:
         screen.blit(ws, (cx - widget_w // 2, cy - wcy))
+
+
+def draw_pressure_widget(screen, state, fonts, cx, cy):
+    """Draw sea-level pressure and the 3-hour trend."""
+    pressure = state.obs_pressure_inhg
+    trend = state.pressure_trend_3h
+    pressure_text = "-- inHg" if pressure is None else f"{pressure:.2f} inHg"
+    if trend is None:
+        trend_text = "3 hr: --"
+    elif trend > 0.005:
+        trend_text = f"3 hr: ↑ {trend:+.2f}"
+    elif trend < -0.005:
+        trend_text = f"3 hr: ↓ {trend:+.2f}"
+    else:
+        trend_text = "3 hr: → 0.00"
+
+    title = f"Pressure ({state.pressure_source})" if state.pressure_source else "Atmospheric Pressure"
+    title_font = fonts.get("pressure_label", fonts["tiny"])
+    panel_w, panel_h = max(200, title_font.render(title, True, TEXT_DIM).get_width() + 10), 100
+    panel_x = cx - panel_w // 2
+    panel_y = cy - panel_h // 2
+    _Draw.rect(screen, PANEL, (panel_x, panel_y, panel_w, panel_h), border_radius=10)
+    draw_text(screen, title, title_font, TEXT_DIM,
+              cx, panel_y + 5, anchor="midtop")
+    draw_text(screen, pressure_text, fonts["small"], TEXT_BRIGHT,
+              cx, panel_y + 28, anchor="midtop")
+    draw_text(screen, trend_text, fonts["tiny"], RAIN_PROB_COLOR,
+              cx, panel_y + 70, anchor="midtop")
 
 
 def draw_tide_widget(screen, state, fonts, x, y, w=480, h=230):
@@ -1682,6 +1972,123 @@ def draw_osv_widget(screen, state, fonts, x, y, w=480):
         draw_text(screen, f"as of {ts_str}", fonts["tiny"], TEXT_DIM, x + w, bar_y + bar_h + 8, anchor="topright")
 
 
+def draw_global_day_night_widget(screen, state, fonts, x, y, w=440, h=260):
+    """Draw a global day/night display."""
+    ws = _render_child(screen, (w, h))
+    _Draw.rect(ws, PANEL, (0, 0, w, h), border_radius=10)
+    draw_text(ws, "World Day / Night", fonts.get("global_day_night", fonts["tiny"]), TEXT_DIM, 10, 4)
+
+    map_x, map_y = 6, 28
+    map_w, map_h = w - 12, h - 34
+    def mercator_row(lat):
+        latr = math.radians(lat)
+        ynorm = (1.0 - math.log(math.tan(latr) + 1 / math.cos(latr)) / math.pi) / 2.0
+        return int(round(ynorm * 512))
+
+    source_y0 = max(0, mercator_row(75.0))
+    source_y_end = max(source_y0 + 1, min(512, mercator_row(-71.0)))
+    source_h = source_y_end - source_y0
+    world_w = 512.0
+    center_world_x = ((LONGITUDE + 180.0) / 360.0) * world_w
+    scale_x = map_w / world_w
+    scale_y = map_h / float(source_h)
+
+    src = pygame.Surface((512, 512))
+    src.fill((220, 225, 230))
+    for tiles in (state.global_map_tiles, state.global_map_label_tiles):
+        for (gx, gy), blob in tiles.items():
+            try:
+                src.blit(pygame.image.load(io.BytesIO(blob)).convert_alpha(), (gx * 256, gy * 256))
+            except Exception as e:
+                print(f"Global map draw error: {e}")
+    cropped = src.subsurface((0, source_y0, 512, source_h))
+    scaled = pygame.transform.smoothscale(cropped, (map_w, map_h))
+    repeated = pygame.Surface((map_w * 2, map_h))
+    repeated.blit(scaled, (0, 0))
+    repeated.blit(scaled, (map_w, 0))
+    crop_left = int(round(center_world_x * scale_x - map_w / 2)) % map_w
+    ws.blit(repeated.subsurface((crop_left, 0, map_w, map_h)), (map_x, map_y))
+
+    sun_lat, sun_lon = _sun_subpoint_utc(datetime.utcnow())
+    decl = math.radians(sun_lat)
+    overlay = pygame.Surface((map_w, map_h), pygame.SRCALPHA)
+    overlay.fill((255, 248, 225, 42))
+    for yy in range(0, map_h, 3):
+        src_y = source_y0 + (yy + 1.5) / scale_y
+        lat = math.atan(math.sinh(math.pi * (1.0 - 2.0 * src_y / 512.0)))
+        for xx in range(0, map_w, 3):
+            src_x = center_world_x + (xx + 1.5 - map_w / 2.0) / scale_x
+            lon = ((src_x % world_w) / world_w) * 360.0 - 180.0
+            dlon = math.radians(lon - sun_lon)
+            if math.sin(lat) * math.sin(decl) + math.cos(lat) * math.cos(decl) * math.cos(dlon) < 0:
+                pygame.draw.rect(overlay, (8, 14, 30, 80), (xx, yy, 3, 3))
+    ws.blit(overlay, (map_x, map_y))
+
+    branch_a, branch_b = [], []
+    tan_decl = math.tan(decl)
+    rows = list(range(0, map_h + 1, 2))
+    if abs(tan_decl) > 1e-12:
+        tangent_lat = 90 - abs(sun_lat)
+        for lat in (-tangent_lat, tangent_lat):
+            latr = math.radians(lat)
+            source_y = (1 - math.asinh(math.tan(latr)) / math.pi) * 256
+            row = (source_y - source_y0) * scale_y
+            if 0 <= row <= map_h:
+                rows.append(row)
+    for yy in sorted(rows):
+        src_y = source_y0 + yy / scale_y
+        ynorm = 1.0 - 2.0 * src_y / 512.0
+        lat = math.degrees(math.atan(math.sinh(math.pi * ynorm)))
+        latr = math.radians(max(-85.0, min(85.0, lat)))
+        val = -math.tan(latr) * tan_decl
+        if abs(val) <= 1.0 + 1e-12:
+            h0 = math.degrees(math.acos(max(-1.0, min(1.0, val))))
+            xs = []
+            for sign in (-1, 1):
+                lon = sun_lon + sign * h0
+                dx = ((lon - LONGITUDE + 180.0) % 360.0) - 180.0
+                xs.append(map_w / 2.0 + dx / 360.0 * (world_w * scale_x))
+            branch_a.append((xs[0], yy))
+            branch_b.append((xs[1], yy))
+
+    for branch in (branch_a, branch_b):
+        for i in range(len(branch) - 1):
+            x1, y1 = branch[i]
+            x2, y2 = branch[i + 1]
+            if abs(x2 - x1) < map_w * 0.75:
+                _Draw.line(ws, (255, 205, 90),
+                           (map_x + x1, map_y + y1), (map_x + x2, map_y + y2), 2)
+
+    axis_x = map_x + map_w // 2
+    _Draw.line(ws, (0, 220, 255), (axis_x, map_y), (axis_x, map_y + map_h), 2)
+    equator_source_y = 256.0
+    equator_y = map_y + int((equator_source_y - source_y0) / source_h * map_h)
+    equator_y = max(map_y, min(map_y + map_h - 1, equator_y))
+    _Draw.line(ws, (0, 0, 0), (map_x, equator_y), (map_x + map_w, equator_y), 2)
+
+    lat_for_map = max(-71.0, min(75.0, LATITUDE))
+    latr = math.radians(lat_for_map)
+    ynorm = (1.0 - math.log(math.tan(latr) + 1 / math.cos(latr)) / math.pi) / 2.0
+    dot_y = map_y + int((ynorm * 512.0 - source_y0) / source_h * map_h)
+    dot_y = max(map_y + 2, min(map_y + map_h - 2, dot_y))
+    _Draw.circle(ws, (0, 0, 0), (axis_x, dot_y), 5)
+    _Draw.circle(ws, (0, 220, 255), (axis_x, dot_y), 3)
+
+    lon_delta = ((sun_lon - LONGITUDE + 180.0) % 360.0) - 180.0
+    sun_x = axis_x + int(lon_delta / 360.0 * map_w)
+    sun_x = max(map_x + 2, min(map_x + map_w - 2, sun_x))
+    sun_lat_clamped = max(-71.0, min(75.0, sun_lat))
+    sun_latr = math.radians(sun_lat_clamped)
+    sun_ynorm = (1.0 - math.log(math.tan(sun_latr) + 1 / math.cos(sun_latr)) / math.pi) / 2.0
+    sun_y = map_y + int((sun_ynorm * 512.0 - source_y0) / source_h * map_h)
+    sun_y = max(map_y + 2, min(map_y + map_h - 2, sun_y))
+    _Draw.circle(ws, (255, 255, 255), (sun_x, sun_y), 6)
+    _Draw.circle(ws, (0, 0, 0), (sun_x, sun_y), 5)
+    _Draw.rect(ws, TEXT_DIM, (map_x, map_y, map_w, map_h), 1, border_radius=6)
+
+    screen.blit(ws, (x, y))
+
+
 # ── Left-column layout engine ─────────────────────────────────────────────────
 # The zone below the current-temp / icon block is divided dynamically among
 # whichever features are enabled.  "Growable" widgets (chart types) expand
@@ -1690,7 +2097,7 @@ def draw_osv_widget(screen, state, fonts, x, y, w=480):
 _COL_X        = 60    # x for text-only widgets (SUNTIME title row)
 _COL_WIDGET_X = 80    # x for chart / bar widgets
 _COL_W        = 440   # width for chart / bar widgets  (right edge at x = 520)
-_COL_Y_TOP    = 340   # top of dynamic zone (just below current-temp / icon block)
+_COL_Y_TOP    = 366   # top of dynamic zone (just below current-temp / icon block)
 _COL_Y_BOT    = 1000  # bottom of dynamic zone (above MOTD bar)
 _COL_MAX_GAP  = 40    # maximum gap between adjacent widgets (actual gap is computed dynamically)
 _COL_MAX_H    = 400   # maximum height a growable widget may reach
@@ -1763,65 +2170,6 @@ def _left_column_layout():
     return result
 
 
-def draw_sensor_widget(screen, state, fonts, x, y, w=440, h=120):
-    panel_y = y + 24
-    panel_h = h - 24
-    _Draw.rect(screen, PANEL, (x, panel_y, w, panel_h), border_radius=10)
-    draw_text(screen, "Last 24 Hours Temp", fonts["tiny"], TEXT_DIM, x, y + 4)
-    now = time.time()
-    readings = [r for r in state.sensor_history if now - SENSOR_HISTORY_SECONDS <= r[0] <= now]
-    meteo = [r for r in state.meteo_history if now - SENSOR_HISTORY_SECONDS <= r[0] <= now]
-    all_readings = readings + meteo
-    if not all_readings:
-        draw_text(screen, "No temperature data", fonts["small"], TEXT_DIM,
-                  x + w // 2, panel_y + panel_h // 2, anchor="center")
-        return
-    legend_font = fonts.get("sensor", fonts["tiny"])
-    draw_text(screen, "Local", legend_font, ACCENT, x + 12, panel_y + 5)
-    draw_text(screen, "Open-Meteo", legend_font, GOLD, x + 85, panel_y + 5)
-    chart_x, chart_y = x + 12, panel_y + 28
-    chart_w, chart_h = w - 24, panel_h - 54
-    hours = min(24, max(1, math.ceil((now - min(r[0] for r in all_readings)) / 3600)))
-    span = hours * 3600
-    low = math.floor(min(r[1] for r in all_readings)) - 20
-    high = math.ceil(max(r[1] for r in all_readings)) + 20
-    for series, color in ((meteo, GOLD), (readings, ACCENT)):
-        points = [
-            (chart_x + int((r[0] - (now - span)) / span * chart_w),
-             chart_y + chart_h - int((r[1] - low) / (high - low) * chart_h))
-            for r in series
-        ]
-        for i, point in enumerate(points):
-            if i and series[i][0] - series[i - 1][0] <= SENSOR_STALE_SECONDS:
-                _Draw.line(screen, color, points[i - 1], point, 2)
-            else:
-                _Draw.circle(screen, color, point, 2)
-    first_minute = math.ceil((now - span) / 60) * 60
-    for minute in range(first_minute, int(now) + 1, 60):
-        if datetime.fromtimestamp(minute).minute != 0:
-            continue
-        if not readings:
-            break
-        reading = min(readings, key=lambda r: abs(r[0] - minute))
-        if abs(reading[0] - minute) > 90:
-            continue
-        px = chart_x + int((minute - (now - span)) / span * chart_w)
-        py = chart_y + chart_h - int((reading[1] - low) / (high - low) * chart_h)
-        offset = 13 * (1 + datetime.fromtimestamp(minute).hour % 2)
-        label_y = py - offset
-        if label_y < chart_y:
-            label_y = py + 3 + offset - 13
-        label_y = min(label_y, chart_y + chart_h - 12)
-        draw_text(screen, f"{round(reading[1])}°", fonts.get("sensor", fonts["tiny"]),
-                  ACCENT, px, label_y, anchor="midtop")
-    draw_text(screen, f"{high}°", fonts["tiny"], TEXT_DIM, chart_x, chart_y)
-    draw_text(screen, f"{low}°", fonts["tiny"], TEXT_DIM,
-              chart_x, chart_y + chart_h, anchor="bottomleft")
-    draw_text(screen, f"{hours}h ago", fonts["tiny"], TEXT_DIM, chart_x, panel_y + panel_h - 20)
-    draw_text(screen, "Now", fonts["tiny"], TEXT_DIM, chart_x + chart_w,
-              panel_y + panel_h - 20, anchor="topright")
-
-
 def draw_suntime(screen, state, fonts, x, y):
     """Sunrise / sunset two-line display.  x,y = top-left; occupies ~52 px tall."""
     daily    = (state.weather or {}).get("daily", {})
@@ -1859,7 +2207,7 @@ def _hourly_series(hourly, key, n=8):
 
 
 def draw_hourly_widget(screen, state, fonts, x, y, w=440, h=200):
-    """8-hour temperature chart with Open-Meteo (cyan) and NWS (gold) overlaid."""
+    """8-hour temperature chart with Open-Meteo (white) and NWS (gold) overlaid."""
     TITLE_H = 24
     PAD_L = 10
     PAD_R = 12
@@ -1923,7 +2271,7 @@ def draw_hourly_widget(screen, state, fonts, x, y, w=440, h=200):
 
     om_pts = [(_cx(i), _ty(s_temps[i])) for i in range(n)]
     if len(om_pts) >= 2:
-        _Draw.lines(screen, ACCENT, False, om_pts, 2)
+        _Draw.lines(screen, TEXT_BRIGHT, False, om_pts, 2)
 
     nws_idx = {t: v for t, v in zip(nws_times, nws_temps)}
     if show_alt and len(nws_times) >= 2:
@@ -1932,7 +2280,7 @@ def draw_hourly_widget(screen, state, fonts, x, y, w=440, h=200):
             _Draw.lines(screen, GOLD, False, nws_pts, 2)
 
     for i, (px, om_py) in enumerate(om_pts):
-        _Draw.circle(screen, ACCENT, (px, om_py), 4 if i == 0 else 3)
+        _Draw.circle(screen, TEXT_BRIGHT, (px, om_py), 4 if i == 0 else 3)
 
         has_nws = s_times[i] in nws_idx
         nws_py = _ty(nws_idx[s_times[i]]) if has_nws else None
@@ -1944,25 +2292,25 @@ def draw_hourly_widget(screen, state, fonts, x, y, w=440, h=200):
             nws_lbl = f"{round(nws_idx[s_times[i]])}\u00b0"
             if abs(om_py - nws_py) < 14:
                 if om_py <= nws_py:
-                    draw_text(screen, om_lbl, fonts["tiny"], ACCENT, px, om_py - 4, anchor="midbottom")
+                    draw_text(screen, om_lbl, fonts["tiny"], TEXT_BRIGHT, px, om_py - 4, anchor="midbottom")
                     draw_text(screen, nws_lbl, fonts["tiny"], GOLD, px, nws_py + 6, anchor="midtop")
                 else:
-                    draw_text(screen, om_lbl, fonts["tiny"], ACCENT, px, om_py + 6, anchor="midtop")
+                    draw_text(screen, om_lbl, fonts["tiny"], TEXT_BRIGHT, px, om_py + 6, anchor="midtop")
                     draw_text(screen, nws_lbl, fonts["tiny"], GOLD, px, nws_py - 4, anchor="midbottom")
             else:
                 if om_py - chart_y < 14:
-                    draw_text(screen, om_lbl, fonts["tiny"], ACCENT, px, om_py + 6, anchor="midtop")
+                    draw_text(screen, om_lbl, fonts["tiny"], TEXT_BRIGHT, px, om_py + 6, anchor="midtop")
                 else:
-                    draw_text(screen, om_lbl, fonts["tiny"], ACCENT, px, om_py - 4, anchor="midbottom")
+                    draw_text(screen, om_lbl, fonts["tiny"], TEXT_BRIGHT, px, om_py - 4, anchor="midbottom")
                 if nws_py - chart_y < 14:
                     draw_text(screen, nws_lbl, fonts["tiny"], GOLD, px, nws_py + 6, anchor="midtop")
                 else:
                     draw_text(screen, nws_lbl, fonts["tiny"], GOLD, px, nws_py - 4, anchor="midbottom")
         else:
             if om_py - chart_y < 14:
-                draw_text(screen, om_lbl, fonts["tiny"], ACCENT, px, om_py + 6, anchor="midtop")
+                draw_text(screen, om_lbl, fonts["tiny"], TEXT_BRIGHT, px, om_py + 6, anchor="midtop")
             else:
-                draw_text(screen, om_lbl, fonts["tiny"], ACCENT, px, om_py - 4, anchor="midbottom")
+                draw_text(screen, om_lbl, fonts["tiny"], TEXT_BRIGHT, px, om_py - 4, anchor="midbottom")
 
     hour_y = chart_y + chart_h + 1
     for i, t_str in enumerate(s_times):
@@ -1975,14 +2323,14 @@ def draw_hourly_widget(screen, state, fonts, x, y, w=440, h=200):
         legend_x = x + 300
         legend_y = y + 20
         legend_gap = 24
-        _Draw.line(screen, ACCENT, (legend_x, legend_y + 8), (legend_x + 18, legend_y + 8), 3)
+        _Draw.line(screen, TEXT_BRIGHT, (legend_x, legend_y + 8), (legend_x + 18, legend_y + 8), 3)
         draw_text(screen, "Open-Meteo", fonts["tiny"], TEXT_DIM, legend_x + 22, legend_y, anchor="topleft")
         _Draw.line(screen, GOLD, (legend_x, legend_y + 8 + legend_gap), (legend_x + 18, legend_y + 8 + legend_gap), 3)
         draw_text(screen, "NWS", fonts["tiny"], TEXT_DIM, legend_x + 22, legend_y + legend_gap, anchor="topleft")
 
 
 def draw_hourly_precip_widget(screen, state, fonts, x, y, w=440, h=200):
-    """8-hour precipitation chance chart with Open-Meteo (cyan) and NWS (gold) overlaid."""
+    """8-hour precipitation chance chart with Open-Meteo (white) and NWS (gold) overlaid."""
     TITLE_H = 24
     PAD_L = 10
     PAD_R = 12
@@ -2044,8 +2392,7 @@ def draw_hourly_precip_widget(screen, state, fonts, x, y, w=440, h=200):
         om_py = _py(pct)
         om_h = max(1, chart_y + chart_h - om_py)
         om_x = cx - bar_w - 2
-        _Draw.rect(screen, (56, 102, 160), (om_x, om_py, bar_w, om_h), border_radius=3)
-        _Draw.rect(screen, ACCENT, (om_x, om_py, bar_w, om_h), 1, border_radius=3)
+        _Draw.rect(screen, TEXT_BRIGHT, (om_x, om_py, bar_w, om_h), border_radius=3)
         om_lbl_y = max(chart_y + 10, om_py - 2)
 
         if s_times[i] in nws_by_time:
@@ -2057,18 +2404,20 @@ def draw_hourly_precip_widget(screen, state, fonts, x, y, w=440, h=200):
             _Draw.rect(screen, GOLD, (nws_x, nws_py, bar_w, nws_h), 1, border_radius=3)
             nws_lbl_y = max(chart_y + 10, nws_py - 2)
 
-            if abs(om_lbl_y - nws_lbl_y) < 12:
+            if round(pct) and round(n_pct) and abs(om_lbl_y - nws_lbl_y) < 12:
                 if om_py <= nws_py:
-                    draw_text(screen, f"{int(round(pct))}%", fonts["tiny"], ACCENT, om_x + bar_w // 2, om_py - 2, anchor="midbottom")
+                    draw_text(screen, f"{int(round(pct))}%", fonts["tiny"], TEXT_BRIGHT, om_x + bar_w // 2, om_py - 2, anchor="midbottom")
                     draw_text(screen, f"{int(round(n_pct))}%", fonts["tiny"], GOLD, nws_x + bar_w // 2, nws_py + 6, anchor="midtop")
                 else:
-                    draw_text(screen, f"{int(round(pct))}%", fonts["tiny"], ACCENT, om_x + bar_w // 2, om_py + 6, anchor="midtop")
+                    draw_text(screen, f"{int(round(pct))}%", fonts["tiny"], TEXT_BRIGHT, om_x + bar_w // 2, om_py + 6, anchor="midtop")
                     draw_text(screen, f"{int(round(n_pct))}%", fonts["tiny"], GOLD, nws_x + bar_w // 2, nws_py - 2, anchor="midbottom")
             else:
-                draw_text(screen, f"{int(round(pct))}%", fonts["tiny"], ACCENT, om_x + bar_w // 2, om_lbl_y, anchor="midbottom")
-                draw_text(screen, f"{int(round(n_pct))}%", fonts["tiny"], GOLD, nws_x + bar_w // 2, nws_lbl_y, anchor="midbottom")
-        else:
-            draw_text(screen, f"{int(round(pct))}%", fonts["tiny"], ACCENT, om_x + bar_w // 2, om_lbl_y, anchor="midbottom")
+                if round(pct):
+                    draw_text(screen, f"{int(round(pct))}%", fonts["tiny"], TEXT_BRIGHT, om_x + bar_w // 2, om_lbl_y, anchor="midbottom")
+                if round(n_pct):
+                    draw_text(screen, f"{int(round(n_pct))}%", fonts["tiny"], GOLD, nws_x + bar_w // 2, nws_lbl_y, anchor="midbottom")
+        elif round(pct):
+            draw_text(screen, f"{int(round(pct))}%", fonts["tiny"], TEXT_BRIGHT, om_x + bar_w // 2, om_lbl_y, anchor="midbottom")
 
     hour_y = chart_y + chart_h + 2
     for i in range(n):
@@ -2082,7 +2431,7 @@ def draw_hourly_precip_widget(screen, state, fonts, x, y, w=440, h=200):
         legend_x = x + 300
         legend_y = y + 20
         legend_gap = 24
-        _Draw.line(screen, ACCENT, (legend_x, legend_y + 8), (legend_x + 18, legend_y + 8), 3)
+        _Draw.line(screen, TEXT_BRIGHT, (legend_x, legend_y + 8), (legend_x + 18, legend_y + 8), 3)
         draw_text(screen, "Open-Meteo", fonts["tiny"], TEXT_DIM, legend_x + 22, legend_y, anchor="topleft")
         _Draw.line(screen, GOLD, (legend_x, legend_y + 8 + legend_gap), (legend_x + 18, legend_y + 8 + legend_gap), 3)
         draw_text(screen, "NWS", fonts["tiny"], TEXT_DIM, legend_x + 22, legend_y + legend_gap, anchor="topleft")
@@ -2196,8 +2545,8 @@ def _daily_temperatures(daily, index, nws_hilo):
 
 
 def draw_air_quality(screen, font, aqi):
-    label = f"Air Quality: {aqi if aqi is not None else '--'}"
-    draw_text(screen, label, font, TEXT_DIM, 60, 306)
+    draw_text(screen, "Air Quality", font, TEXT_DIM, 60, 332)
+    draw_text(screen, aqi if aqi is not None else "--", font, TEXT_DIM, 235, 332, anchor="topright")
     if aqi is None:
         return
     for limit, color, category in (
@@ -2210,9 +2559,16 @@ def draw_air_quality(screen, font, aqi):
     ):
         if aqi <= limit:
             break
-    box_x = 60 + font.render(label, True, TEXT_DIM).get_width() + 8
-    _Draw.rect(screen, color, (box_x, 310, 14, 14))
-    draw_text(screen, f"({category})", font, TEXT_DIM, box_x + 22, 306)
+    _Draw.rect(screen, color, (246, 336, 14, 14))
+    draw_text(screen, f"({category})", font, TEXT_DIM, 268, 332)
+
+
+def _draw_temperature_readout(screen, font, source, temperature, humidity, color, y):
+    temp = f"{round(temperature)}°" if isinstance(temperature, (int, float)) and math.isfinite(temperature) else "--°"
+    rh = f"{round(humidity)}%" if isinstance(humidity, (int, float)) and math.isfinite(humidity) else "--%"
+    draw_text(screen, source, font, color, 60, y)
+    draw_text(screen, temp, font, color, 235, y, anchor="topright")
+    draw_text(screen, f"|  Humidity {rh}", font, color, 246, y)
 
 
 def draw_screen(screen, state, fonts, tick):
@@ -2226,11 +2582,11 @@ def draw_screen(screen, state, fonts, tick):
         runtime_error_source = state.runtime_error_source
         runtime_error_message = state.runtime_error_message
         now_local = datetime.now().astimezone()
-        draw_text(screen, now_local.strftime("%I:%M %p"), fonts["medium"], TEXT_DIM, W - 40, 40, anchor="topright")
+        draw_text(screen, now_local.strftime("%I:%M %p"), fonts["medium"], TEXT_BRIGHT, W - 40, 40, anchor="topright")
         draw_text(screen, LOCATION_NAME, fonts["large"], TEXT_BRIGHT, 60, 40)
         date_display = f"{now_local:%A, %B} {now_local.day}, {now_local:%Y}"
         tz_abbrev = now_local.tzname() or "UNKNOWN"
-        draw_text(screen, date_display, fonts["small"], TEXT_DIM, W // 2, 52, anchor="midtop")
+        draw_text(screen, date_display, fonts["small"], TEXT_BRIGHT, W // 2, 52, anchor="midtop")
 
         cur = (state.weather or {}).get("current")
         daily = (state.weather or {}).get("daily")
@@ -2257,14 +2613,12 @@ def draw_screen(screen, state, fonts, tick):
                 icon_x = 60 + temp_surf.get_width() + 18 + 65
                 draw_weather_icon(screen, cur["weather_code"], icon_x, 100 + temp_surf.get_height() // 2, 130, GOLD)
             if sensor_enabled:
-                label = f"Live {round(sensor[1])}°  |  Humidity {round(sensor[2])}%" if sensor_live else "Live --°  |  Humidity --%"
-                draw_text(screen, label, fonts["tiny"], ACCENT, 60, 254)
-            meteo_temp = (cur or {}).get("temperature_2m")
-            meteo_humidity = (cur or {}).get("relative_humidity_2m")
-            temp_label = f"{round(meteo_temp)}°" if isinstance(meteo_temp, (int, float)) and math.isfinite(meteo_temp) else "--°"
-            humidity_label = f"{round(meteo_humidity)}%" if isinstance(meteo_humidity, (int, float)) and math.isfinite(meteo_humidity) else "--%"
-            draw_text(screen, f"Open-Meteo {temp_label}  |  Humidity {humidity_label}",
-                      fonts["tiny"], GOLD, 60, 280)
+                _draw_temperature_readout(screen, fonts["tiny"], "Live",
+                                          sensor[1] if sensor_live else None, sensor[2] if sensor_live else None, ACCENT, 254)
+            _draw_temperature_readout(screen, fonts["tiny"], "NWS",
+                                      state.obs_temp_f, state.obs_rh, TEXT_BRIGHT, 280)
+            _draw_temperature_readout(screen, fonts["tiny"], "Open-Meteo",
+                                      (cur or {}).get("temperature_2m"), (cur or {}).get("relative_humidity_2m"), GOLD, 306)
         else:
             bootstrap_loading = (not weather_loaded_once) and (time.time() - started_at < 90)
             if bootstrap_loading:
@@ -2288,9 +2642,12 @@ def draw_screen(screen, state, fonts, tick):
             map_left = screen.point((map_draw_x, 0))[0]
             map_center_x = (map_left + round(768 * screen.scale) // 2) / screen.scale
         draw_wind_widget(screen, state, fonts, map_center_x, my + mh + 50)
+        if FEATURES["PRESSURE"]:
+            draw_pressure_widget(screen, state, fonts, map_center_x + 180, my + mh + 50)
 
         # 10-Day Forecast
-        forecast_x, forecast_y, row_h = W - 560, 140, 60
+        forecast_x, forecast_y = W - 560, 140
+        row_h = 60
         table_font = fonts.get("table", fonts["tiny"])
         _Draw.rect(screen, PANEL, (forecast_x, forecast_y, 520, 34 + 10 * row_h), border_radius=15)
         for label, dx in (("Day", 12), ("Weather", 140)):
@@ -2329,10 +2686,11 @@ def draw_screen(screen, state, fonts, tick):
             draw_text(screen, rain, table_font, RAIN if row_has_daily and precip_in > 0.01 else TEXT_DIM,
                       forecast_x + 510, cy, anchor="midright")
 
-        if sensor_enabled:
-            sensor_y = forecast_y + 34 + 10 * row_h + 24
-            draw_sensor_widget(screen, state, fonts, forecast_x, sensor_y,
-                               w=520, h=_COL_Y_BOT - sensor_y)
+        if FEATURES["GLOBAL_DAY_NIGHT"]:
+            global_y = forecast_y + 34 + 10 * row_h + 12
+            draw_global_day_night_widget(
+                screen, state, fonts, forecast_x, global_y, w=520, h=214,
+            )
 
         # Left-column dynamic layout — positions and heights computed by _left_column_layout()
         for _wkey, _wy, _wh in _left_column_layout():
@@ -2464,6 +2822,8 @@ def main():
         "medium": _RenderFont(regular_font_path, 40, screen.scale),
         "small":  _RenderFont(regular_font_path, 30, screen.scale),
         "tiny":   _RenderFont(regular_font_path, 20, screen.scale),
+        "pressure_label": _RenderFont(regular_font_path, 18, screen.scale),
+        "global_day_night": _RenderFont(pygame.font.match_font("dejavusans"), 20, screen.scale),
         "sensor": _RenderFont(regular_font_path, 12, screen.scale),
         "table":  _RenderFont(regular_font_path, 22, screen.scale),
     }

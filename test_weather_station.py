@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import json
 import math
 import os
@@ -125,11 +126,266 @@ class DeploymentSettingsTests(unittest.TestCase):
         self.assertEqual(merged.get("FEATURES", "LOCAL_SENSOR"), "http://sensor/readings")
 
 
+class PressureTests(unittest.TestCase):
+    def setUp(self):
+        self.data = {
+            "current": {"time": "2026-12-19T10:30", "temperature_2m": 40, "pressure_msl": 1018.5},
+            "hourly": {"time": ["2026-12-19T07:00", "2026-12-19T08:00"],
+                       "pressure_msl": [1014.0, 1016.0]},
+        }
+
+    def test_open_meteo_pressure_interpolates_three_hour_change(self):
+        pressure, trend = ws._open_meteo_pressure(self.data)
+        self.assertAlmostEqual(pressure, 1018.5 / 33.86389)
+        self.assertAlmostEqual(trend, 3.5 / 33.86389)
+        self.data["hourly"]["pressure_msl"][0] = None
+        self.assertEqual(ws._open_meteo_pressure(self.data), (pressure, None))
+        self.data["current"]["pressure_msl"] = float("nan")
+        self.assertEqual(ws._open_meteo_pressure(self.data), (None, None))
+
+    def test_weather_falls_back_when_nws_station_has_no_pressure(self):
+        state = ws.AppState()
+        with (
+            patch.dict(ws.FEATURES, {"LOCAL_SENSOR": False, "ALT_PREDICTIONS": False}),
+            patch.object(ws, "_resolve_nws_endpoints", return_value=("forecast", "station", "America/New_York")),
+            patch.object(ws, "_cached_fetch", return_value=json.dumps(self.data).encode()) as fetch,
+            patch.object(ws, "_fetch_nws_hilo", return_value=({}, None, None, None, None)),
+        ):
+            state._do_update_weather()
+        self.assertEqual(state.pressure_source, "Open-Meteo")
+        self.assertAlmostEqual(state.obs_pressure_inhg, 1018.5 / 33.86389)
+        self.assertAlmostEqual(state.pressure_trend_3h, 3.5 / 33.86389)
+        self.assertIn("past_hours=4", fetch.call_args.args[0])
+        self.assertIn("pressure_msl", fetch.call_args.args[0])
+
+    def test_weather_uses_open_meteo_when_nws_endpoint_is_down(self):
+        state = ws.AppState()
+        with (
+            patch.dict(ws.FEATURES, {"LOCAL_SENSOR": False, "ALT_PREDICTIONS": False}),
+            patch.object(ws, "_resolve_nws_endpoints", side_effect=RuntimeError("offline")),
+            patch.object(ws, "_cached_fetch", return_value=json.dumps(self.data).encode()) as fetch,
+            patch.object(ws, "_fetch_nws_hilo") as nws,
+        ):
+            state._do_update_weather()
+        self.assertTrue(state.weather_loaded_once)
+        self.assertEqual(state.pressure_source, "Open-Meteo")
+        self.assertIn("timezone=auto", fetch.call_args.args[0])
+        nws.assert_not_called()
+
+    def test_nws_pressure_takes_priority_without_mixing_trends(self):
+        state = ws.AppState()
+        with (
+            patch.dict(ws.FEATURES, {"LOCAL_SENSOR": False, "ALT_PREDICTIONS": False}),
+            patch.object(ws, "_resolve_nws_endpoints", return_value=("forecast", "station", "America/New_York")),
+            patch.object(ws, "_cached_fetch", return_value=json.dumps(self.data).encode()),
+            patch.object(ws, "_fetch_nws_hilo", return_value=({}, None, None, 30.1, None)),
+        ):
+            state._do_update_weather()
+        self.assertEqual((state.obs_pressure_inhg, state.pressure_trend_3h, state.pressure_source),
+                         (30.1, None, "NWS"))
+
+    def test_pressure_panel_is_compact_and_labels_the_source(self):
+        ws.pygame.font.init()
+        font_path = os.path.join(os.path.dirname(ws.__file__), "assets", "LiberationSans-Regular.ttf")
+        for scale in (1, 2):
+            screen = ws._RenderSurface(ws.pygame.Surface((400 * scale, 200 * scale)), (400, 200))
+            fonts = {key: ws._RenderFont(font_path, size, scale)
+                     for key, size in (("pressure_label", 18), ("tiny", 20), ("small", 30))}
+            for source, title in (("NWS", "Pressure (NWS)"), ("Open-Meteo", "Pressure (Open-Meteo)"),
+                                  (None, "Atmospheric Pressure")):
+                with self.subTest(scale=scale, source=source):
+                    state = ws.AppState()
+                    state.pressure_source = source
+                    state.obs_pressure_inhg = 30.08
+                    state.pressure_trend_3h = -0.01
+                    with patch.object(ws, "draw_text", wraps=ws.draw_text) as text, \
+                            patch.object(ws._Draw, "rect", wraps=ws._Draw.rect) as rect:
+                        ws.draw_pressure_widget(screen, state, fonts, 200, 100)
+                    rect.assert_called_once_with(screen, ws.PANEL, (100, 50, 200, 100), border_radius=10)
+                    text.assert_any_call(screen, title, fonts["pressure_label"], ws.TEXT_DIM, 200, 55, anchor="midtop")
+                    text.assert_any_call(screen, "30.08 inHg", fonts["small"], ws.TEXT_BRIGHT, 200, 78, anchor="midtop")
+                    self.assertLessEqual(fonts["pressure_label"].render(title, True, ws.TEXT_DIM).get_width(), 190)
+
+
+class DayNightRenderingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.video_env = patch.dict(os.environ, {"SDL_VIDEODRIVER": "dummy"})
+        cls.video_env.start()
+        ws.pygame.display.init()
+        ws.pygame.display.set_mode((1, 1))
+        ws.pygame.font.init()
+
+    @classmethod
+    def tearDownClass(cls):
+        ws.pygame.display.quit()
+        cls.video_env.stop()
+
+    def test_global_map_tints_only_the_widget(self):
+        state = ws.AppState()
+        tile = ws.pygame.Surface((256, 256))
+        tile.fill((65, 115, 180))
+        data = io.BytesIO()
+        ws.pygame.image.save(tile, data, "tile.png")
+        state.global_map_tiles = {(x, y): data.getvalue() for x in range(2) for y in range(2)}
+        with (
+            patch.object(ws, "_sun_subpoint_utc", return_value=(-23.4, 0)),
+            patch.object(ws, "LONGITUDE", 0),
+            patch.object(ws, "LATITUDE", 0),
+        ):
+            for scale in (1, 2):
+                with self.subTest(scale=scale):
+                    surface = ws.pygame.Surface((700 * scale, 300 * scale))
+                    surface.fill((7, 9, 11))
+                    screen = ws._RenderSurface(surface, (700, 300))
+                    font = ws._RenderFont(None, 20, screen.scale)
+                    ws.draw_global_day_night_widget(screen, state, {"tiny": font}, 80, 40, 520, 214)
+                    for point, tint in (((411, 223), (255, 248, 225, 42)), ((411, 91), (8, 14, 30, 80))):
+                        reference = ws.pygame.Surface((1, 1))
+                        reference.fill((65, 115, 180))
+                        overlay = ws.pygame.Surface((1, 1), ws.pygame.SRCALPHA)
+                        overlay.fill(tint)
+                        reference.blit(overlay, (0, 0))
+                        for actual, expected in zip(surface.get_at(screen.point(point))[:3], reference.get_at((0, 0))[:3]):
+                            self.assertLessEqual(abs(actual - expected), 5)
+                    self.assertEqual(surface.get_at(screen.point((30, 30)))[:3], (7, 9, 11))
+
+    def test_global_map_centers_on_configured_longitude(self):
+        state = ws.AppState()
+        for x, color in enumerate(((180, 30, 30), (30, 180, 30))):
+            tile = ws.pygame.Surface((256, 256))
+            tile.fill(color)
+            data = io.BytesIO()
+            ws.pygame.image.save(tile, data, "tile.png")
+            for y in range(2):
+                state.global_map_tiles[(x, y)] = data.getvalue()
+        font = ws.pygame.font.Font(None, 20)
+        with patch.object(ws, "_sun_subpoint_utc", return_value=(-23.4, 0)):
+            for longitude, left_color in ((0, (180, 30, 30)), (180, (30, 180, 30))):
+                with self.subTest(longitude=longitude), patch.object(ws, "LONGITUDE", longitude):
+                    surface = ws.pygame.Surface((520, 214))
+                    ws.draw_global_day_night_widget(surface, state, {"tiny": font}, 0, 0, 520, 214)
+                    pixel = surface.get_at((70, 50))
+                    self.assertGreater(pixel[left_color.index(180)], pixel[left_color.index(30)])
+
+    def test_global_tiles_are_cached_and_retained_offline(self):
+        state = ws.AppState()
+        tile = ws.pygame.Surface((256, 256))
+        data = io.BytesIO()
+        ws.pygame.image.save(tile, data, "tile.png")
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(ws, "TILE_CACHE_DIR", directory),
+            patch.dict(ws.FEATURES, {"GLOBAL_DAY_NIGHT": True}),
+            patch.object(ws, "safe_fetch", side_effect=lambda url, **kwargs: data.getvalue() if "/tile/1/" in url else None) as fetch,
+        ):
+            state._do_update_map()
+            self.assertEqual(len(state.global_map_tiles), 4)
+            self.assertEqual(len(state.global_map_label_tiles), 4)
+            self.assertTrue(state.screen_dirty)
+            self.assertEqual(sum("/tile/1/" in c.args[0] for c in fetch.call_args_list), 8)
+            fetch.reset_mock()
+            state._do_update_map()
+            self.assertFalse(any("/tile/1/" in c.args[0] for c in fetch.call_args_list))
+            with patch.object(ws.os.path, "exists", return_value=False), patch.object(ws, "safe_fetch", return_value=None):
+                state._do_update_map()
+            self.assertEqual(len(state.global_map_tiles), 4)
+            self.assertEqual(len(state.global_map_label_tiles), 4)
+            fetch.reset_mock()
+            with patch.dict(ws.FEATURES, {"GLOBAL_DAY_NIGHT": False}):
+                state._do_update_map()
+            self.assertFalse(any("/tile/1/" in c.args[0] for c in fetch.call_args_list))
+
+    def test_invalid_global_tiles_are_not_cached(self):
+        state = ws.AppState()
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(ws, "TILE_CACHE_DIR", directory),
+            patch.dict(ws.FEATURES, {"GLOBAL_DAY_NIGHT": True}),
+            patch.object(ws, "safe_fetch", return_value=b"not an image"),
+        ):
+            state._do_update_map()
+            self.assertFalse(state.global_map_tiles)
+            self.assertFalse(state.global_map_label_tiles)
+            self.assertEqual(list(pathlib.Path(directory).iterdir()), [])
+
+    def test_global_terminator_connects_at_polar_tangent(self):
+        fonts = {"tiny": ws.pygame.font.Font(None, 20)}
+        def row(lat):
+            return (1 - math.asinh(math.tan(math.radians(lat))) / math.pi) * 256
+        top, bottom = round(row(75)), round(row(-71))
+        with patch.object(ws, "LONGITUDE", 0), patch.object(ws, "LATITUDE", 0):
+            for sun_lat in (-23.4, 23.4):
+                surface = ws.pygame.Surface((520, 214))
+                with patch.object(ws, "_sun_subpoint_utc", return_value=(sun_lat, 30)):
+                    ws.draw_global_day_night_widget(surface, ws.AppState(), fonts, 0, 0, 520, 214)
+                for lat in (-66.6, 66.6):
+                    with self.subTest(sun_lat=sun_lat, latitude=lat):
+                        lon = 30 if lat * sun_lat < 0 else -150
+                        tangent_y = 28 + round((row(lat) - top) / (bottom - top) * 180)
+                        tangent_x = 6 + round((0.5 + lon / 360) * 508)
+                        colors = {surface.get_at((x, y))[:3]
+                                  for x in range(tangent_x - 2, tangent_x + 3)
+                                  for y in range(tangent_y - 2, tangent_y + 3)}
+                        self.assertIn((255, 205, 90), colors)
+
+    def test_local_shading_uses_mercator_latitude(self):
+        n = 2 ** 7
+        world_w = n * 256
+        colors = []
+        with patch.object(ws, "_sun_subpoint_utc", return_value=(-23.4, 0)):
+            for latitude in (65, -65):
+                world_x = (50 + 180) / 360 * world_w
+                world_y = (1 - math.asinh(math.tan(math.radians(latitude))) / math.pi) / 2 * world_w
+                surface = ws.pygame.Surface((768, 768))
+                surface.fill((220, 225, 230))
+                ws.draw_day_night_overlay(surface, world_x, world_y, n)
+                colors.append(surface.get_at((384, 384)).r)
+        self.assertLess(colors[0], 180)
+        self.assertGreater(colors[1], 200)
+
+    def test_global_widget_fits_below_full_height_forecast(self):
+        screen = ws.pygame.Surface((1920, 1080))
+        fonts = {key: ws.pygame.font.Font(None, 20)
+                 for key in ("huge", "large", "medium", "small", "tiny")}
+        state = ws.AppState()
+        state.motd_last_cycle = ws.time.time()
+        for enabled in (False, True):
+            with (
+                self.subTest(enabled=enabled),
+                patch.dict(ws.FEATURES, {
+                    "GLOBAL_DAY_NIGHT": enabled, "LOCAL_SENSOR": False,
+                    "PRESSURE": False, "SUNTIME": False, "HOURLY_FORECAST": False,
+                    "HOURLY_PRECIP": False, "OSV_COUNT": False, "OSV_TIDES": False,
+                    "COORDINATE_TIDES": False, "POTOMAC": False,
+                }),
+                patch.object(ws, "draw_map"),
+                patch.object(ws, "draw_wind_widget"),
+                patch.object(ws, "draw_global_day_night_widget") as widget,
+                patch.object(ws._Draw, "rect", wraps=ws._Draw.rect) as rect,
+            ):
+                ws.draw_screen(screen, state, fonts, 0)
+            rectangles = [call.args[2] for call in rect.call_args_list]
+            self.assertIn((1360, 140, 520, 634), rectangles)
+            if enabled:
+                widget.assert_called_once_with(screen, state, fonts, 1360, 786, w=520, h=214)
+                self.assertLessEqual(786 + 214, ws._COL_Y_BOT)
+            else:
+                widget.assert_not_called()
+
+
 class DisplayScalingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         ws.pygame.font.init()
         cls.font_path = os.path.join(os.path.dirname(ws.__file__), "assets", "LiberationSans-Regular.ttf")
+
+    def setUp(self):
+        features = patch.dict(ws.FEATURES, {
+            "LOCAL_DAY_NIGHT": False, "GLOBAL_DAY_NIGHT": False, "PRESSURE": False,
+        })
+        features.start()
+        self.addCleanup(features.stop)
 
     def test_dashboard_fits_common_display_sizes_without_stretching(self):
         cases = [
@@ -782,7 +1038,6 @@ class CurrentTemperatureTests(unittest.TestCase):
     def test_air_quality_categories_and_missing_reading(self):
         screen = MagicMock()
         font = MagicMock()
-        font.render.return_value.get_width.return_value = 180
         cases = (
             (0, (0, 228, 0), "Good"),
             (50, (0, 228, 0), "Good"),
@@ -800,12 +1055,13 @@ class CurrentTemperatureTests(unittest.TestCase):
             with self.subTest(aqi=value), patch.object(ws, "draw_text") as text, \
                     patch.object(ws._Draw, "rect") as rect:
                 ws.draw_air_quality(screen, font, value)
-                self.assertEqual(text.call_args_list[0].args[1], f"Air Quality: {value}")
-                self.assertEqual(text.call_args_list[1].args[1], f"({category})")
-                rect.assert_called_once_with(screen, color, (248, 310, 14, 14))
+                text.assert_any_call(screen, "Air Quality", font, ws.TEXT_DIM, 60, 332)
+                text.assert_any_call(screen, value, font, ws.TEXT_DIM, 235, 332, anchor="topright")
+                text.assert_any_call(screen, f"({category})", font, ws.TEXT_DIM, 268, 332)
+                rect.assert_called_once_with(screen, color, (246, 336, 14, 14))
         with patch.object(ws, "draw_text") as text, patch.object(ws._Draw, "rect") as rect:
             ws.draw_air_quality(screen, font, None)
-            self.assertEqual(text.call_args.args[1], "Air Quality: --")
+            text.assert_any_call(screen, "--", font, ws.TEXT_DIM, 235, 332, anchor="topright")
             rect.assert_not_called()
 
     def test_air_quality_failure_and_recovery_do_not_replace_weather(self):
@@ -839,7 +1095,8 @@ class CurrentTemperatureTests(unittest.TestCase):
         ):
             ws.draw_screen(screen, state, fonts, 0)
         labels = [call.args[1] for call in text.call_args_list]
-        self.assertIn("Air Quality: 66", labels)
+        self.assertIn("Air Quality", labels)
+        self.assertIn(66, labels)
         self.assertIn("(Moderate)", labels)
 
     def test_top_left_shows_both_sources_and_missing_humidity(self):
@@ -849,6 +1106,8 @@ class CurrentTemperatureTests(unittest.TestCase):
         state = ws.AppState()
         state.sensor_reading = (1000, 68, 54)
         state.air_quality = 66
+        state.obs_temp_f = 67.4
+        state.obs_rh = 60.6
         state.weather = {"current": {
             "temperature_2m": 65.2, "relative_humidity_2m": 72, "weather_code": 0,
         }}
@@ -869,20 +1128,29 @@ class CurrentTemperatureTests(unittest.TestCase):
                 ws.draw_screen(screen, state, fonts, 0)
             self.assertEqual(fonts["huge"].render.call_args.args[0], "68°")
             labels = [c.args[1] for c in text.call_args_list]
-            self.assertIn("Live 68°  |  Humidity 54%", labels)
-            live = next(c for c in text.call_args_list if c.args[1] == "Live 68°  |  Humidity 54%")
-            self.assertEqual(live.args[4:], (60, 254))
-            self.assertIn("Open-Meteo 65°  |  Humidity 72%", labels)
-            self.assertIn("Air Quality: 66", labels)
+            for source, temp, humidity, color, y in (
+                ("Live", "68°", "54%", ws.ACCENT, 254),
+                ("NWS", "67°", "61%", ws.TEXT_BRIGHT, 280),
+                ("Open-Meteo", "65°", "72%", ws.GOLD, 306),
+            ):
+                text.assert_any_call(screen, source, fonts["tiny"], color, 60, y)
+                text.assert_any_call(screen, temp, fonts["tiny"], color, 235, y, anchor="topright")
+                text.assert_any_call(screen, f"|  Humidity {humidity}", fonts["tiny"], color, 246, y)
+            self.assertIn("Air Quality", labels)
+            text.assert_any_call(screen, 66, fonts["tiny"], ws.TEXT_DIM, 235, 332, anchor="topright")
             self.assertIn("(Moderate)", labels)
-            meteo = next(c for c in text.call_args_list if c.args[1] == "Open-Meteo 65°  |  Humidity 72%")
-            aqi = next(c for c in text.call_args_list if c.args[1] == "Air Quality: 66")
+            meteo = next(c for c in text.call_args_list if c.args[1] == "Open-Meteo")
+            aqi = next(c for c in text.call_args_list if c.args[1] == "Air Quality")
             self.assertGreater(aqi.args[5], meteo.args[5])
             state.weather["current"]["relative_humidity_2m"] = None
+            state.obs_temp_f = None
+            state.obs_rh = float("nan")
+            text.reset_mock()
             with self.assertRaises(StopDrawing):
                 ws.draw_screen(screen, state, fonts, 0)
-            self.assertTrue(any(c.args[1] == "Open-Meteo 65°  |  Humidity --%"
-                                for c in text.call_args_list))
+            text.assert_any_call(screen, "|  Humidity --%", fonts["tiny"], ws.GOLD, 246, 306)
+            text.assert_any_call(screen, "--°", fonts["tiny"], ws.TEXT_BRIGHT, 235, 280, anchor="topright")
+            text.assert_any_call(screen, "|  Humidity --%", fonts["tiny"], ws.TEXT_BRIGHT, 246, 280)
 
     def test_display_uses_open_meteo_temperature(self):
         class StopDrawing(Exception):
@@ -905,6 +1173,9 @@ class CurrentTemperatureTests(unittest.TestCase):
         self.assertEqual(fonts["huge"].render.call_args.args[0], "67°")
         screen.blit.assert_called_once_with(fonts["huge"].render.return_value, (60, 100))
         clock = text.call_args_list[0]
+        date = text.call_args_list[2]
+        self.assertEqual(clock.args[3], ws.TEXT_BRIGHT)
+        self.assertEqual(date.args[3], ws.TEXT_BRIGHT)
         self.assertEqual(clock.args[4:], (1880, 40))
         self.assertEqual(clock.kwargs, {"anchor": "topright"})
         self.assertEqual(icon.call_args.args[3], 180)
@@ -927,8 +1198,8 @@ class CurrentTemperatureTests(unittest.TestCase):
             patch.object(ws, "draw_hourly_widget") as hourly,
         ):
             ws.draw_screen(screen, state, fonts, 0)
-        self.assertEqual(suntime.call_args.args[4], 340)
-        self.assertEqual(hourly.call_args.args[4], 432)
+        self.assertEqual(suntime.call_args.args[4], 366)
+        self.assertEqual(hourly.call_args.args[4], 458)
 
     def test_update_keeps_nws_highs_and_lows(self):
         state = ws.AppState()
@@ -936,7 +1207,7 @@ class CurrentTemperatureTests(unittest.TestCase):
         with (
             patch.object(ws, "_resolve_nws_endpoints", return_value=("forecast", "station", "America/New_York")),
             patch.object(ws, "_cached_fetch", return_value=b'{"current": {"temperature_2m": 67}}'),
-            patch.object(ws, "_fetch_nws_hilo", return_value=hilo),
+            patch.object(ws, "_fetch_nws_hilo", return_value=(hilo, None, None, None, None)),
             patch.dict(ws.FEATURES, {"ALT_PREDICTIONS": False}),
         ):
             state._do_update_weather()
@@ -1008,6 +1279,37 @@ class ForecastTableTests(unittest.TestCase):
                 self.assertEqual(labels.count("No forecast"), 10)
                 self.assertEqual(labels.count("--"), 20)
 
+    def test_temperature_widget_uses_white_for_open_meteo(self):
+        times = [f"2026-12-04T{hour:02}:00" for hour in range(8, 11)]
+        for show_alt in (False, True):
+            with (
+                self.subTest(show_alt=show_alt),
+                patch.dict(ws.FEATURES, {"ALT_PREDICTIONS": show_alt}),
+                patch.object(ws, "_hourly_series", side_effect=[
+                    (times, [60, 65, 70]), (times, [61, 66, 71]),
+                ]),
+                patch.object(ws, "draw_text") as text,
+                patch.object(ws._Draw, "rect"),
+                patch.object(ws._Draw, "line") as line,
+                patch.object(ws._Draw, "lines") as lines,
+                patch.object(ws._Draw, "circle") as circle,
+            ):
+                ws.draw_hourly_widget(
+                    MagicMock(), ws.AppState(), {"tiny": MagicMock(), "small": MagicMock()}, 80, 310
+                )
+            self.assertEqual([c.args[1] for c in lines.call_args_list],
+                             [ws.TEXT_BRIGHT, ws.GOLD] if show_alt else [ws.TEXT_BRIGHT])
+            self.assertEqual([c.args[1] for c in circle.call_args_list].count(ws.TEXT_BRIGHT), 3)
+            for value in (60, 65, 70):
+                label = next(c for c in text.call_args_list if c.args[1] == f"{value}°")
+                self.assertEqual(label.args[3], ws.TEXT_BRIGHT)
+            if show_alt:
+                self.assertEqual([c.args[1] for c in circle.call_args_list].count(ws.GOLD), 3)
+                self.assertTrue(any(c.args[1] == ws.TEXT_BRIGHT and c.args[-1] == 3 for c in line.call_args_list))
+                for value in (61, 66, 71):
+                    label = next(c for c in text.call_args_list if c.args[1] == f"{value}°")
+                    self.assertEqual(label.args[3], ws.GOLD)
+
     def test_rain_widget_draws_bars_again(self):
         with (
             patch.dict(ws.FEATURES, {"ALT_PREDICTIONS": False}),
@@ -1021,7 +1323,37 @@ class ForecastTableTests(unittest.TestCase):
             ws.draw_hourly_precip_widget(
                 MagicMock(), ws.AppState(), {"tiny": MagicMock(), "small": MagicMock()}, 80, 310
             )
-        self.assertEqual(rect.call_count, 5)
+        self.assertEqual(rect.call_count, 3)
+
+    def test_rain_widget_hides_zero_labels_for_both_sources(self):
+        times = [f"2026-12-04T{hour:02}:00" for hour in range(8, 13)]
+        for show_alt in (False, True):
+            with (
+                self.subTest(show_alt=show_alt),
+                patch.dict(ws.FEATURES, {"ALT_PREDICTIONS": show_alt}),
+                patch.object(ws, "_hourly_series", side_effect=[
+                    (times, [0, 1, 0, 10, 0.1]),
+                    (times, [1, 0, 0, 10, 2]),
+                ]),
+                patch.object(ws, "draw_text") as text,
+                patch.object(ws._Draw, "rect") as rect,
+                patch.object(ws._Draw, "line") as line,
+            ):
+                ws.draw_hourly_precip_widget(
+                    MagicMock(), ws.AppState(), {"tiny": MagicMock(), "small": MagicMock()}, 80, 310
+                )
+            labels = [c for c in text.call_args_list if c.args[1].endswith("%")]
+            self.assertEqual([c.args[1] for c in labels],
+                             ["1%", "1%", "10%", "10%", "2%"] if show_alt else ["1%", "10%"])
+            self.assertTrue(all(c.kwargs["anchor"] == "midbottom" for c in labels if c.args[1] == "1%"))
+            self.assertEqual([c.args[3] for c in labels],
+                             [ws.GOLD, ws.TEXT_BRIGHT, ws.TEXT_BRIGHT, ws.GOLD, ws.GOLD]
+                             if show_alt else [ws.TEXT_BRIGHT, ws.TEXT_BRIGHT])
+            self.assertEqual([c.args[1] for c in rect.call_args_list].count(ws.TEXT_BRIGHT), 5)
+            self.assertEqual(rect.call_count, 16 if show_alt else 6)
+            if show_alt:
+                self.assertEqual([c.args[1] for c in rect.call_args_list].count(ws.GOLD), 5)
+                self.assertTrue(any(c.args[1] == ws.TEXT_BRIGHT and c.args[-1] == 3 for c in line.call_args_list))
 
     def test_rain_axis_labels_all_eight_bar_groups(self):
         times = [f"2026-12-04T{hour:02}:00" for hour in range(8, 16)]
@@ -1232,12 +1564,14 @@ class LiveSensorTests(unittest.TestCase):
             with self.assertRaises(StopDrawing):
                 ws.draw_screen(screen, state, fonts, 0)
             self.assertEqual(fonts["huge"].render.call_args.args[0], "68°")
-            self.assertTrue(any(c.args[1] == "Live 68°  |  Humidity 54%" for c in text.call_args_list))
+            text.assert_any_call(screen, "68°", fonts["tiny"], ws.ACCENT, 235, 254, anchor="topright")
+            text.assert_any_call(screen, "|  Humidity 54%", fonts["tiny"], ws.ACCENT, 246, 254)
             now.return_value += ws.SENSOR_STALE_SECONDS + 1
             with self.assertRaises(StopDrawing):
                 ws.draw_screen(screen, state, fonts, 0)
             self.assertEqual(fonts["huge"].render.call_args.args[0], "--°")
-            self.assertTrue(any(c.args[1] == "Live --°  |  Humidity --%" for c in text.call_args_list))
+            text.assert_any_call(screen, "--°", fonts["tiny"], ws.ACCENT, 235, 254, anchor="topright")
+            text.assert_any_call(screen, "|  Humidity --%", fonts["tiny"], ws.ACCENT, 246, 254)
 
     def test_all_widgets_fit_with_sensor_enabled(self):
         for sensor in (False, True):
