@@ -789,6 +789,7 @@ class AppState:
         self.global_map_label_tiles = {}
         self.last_weather_upd = 0
         self.last_map_upd = 0
+        self.last_global_map_upd = 0
         self.backoff_until = 0
         self.motd = "Loading..."
         self.motd_pool = []
@@ -820,6 +821,7 @@ class AppState:
         self.lock = threading.Lock()
         self._weather_running = False
         self._map_running = False
+        self._global_map_running = False
         self.runtime_error_source = None
         self.runtime_error_message = None
         self.runtime_error_at = 0
@@ -1144,39 +1146,53 @@ class AppState:
             self.radar_tiles = new_radar_tiles
             self.last_map_upd = time.time()
             self.screen_dirty = True
+
+    def update_global_map(self):
+        if not FEATURES["GLOBAL_DAY_NIGHT"] or self._global_map_running:
+            return
+        self._global_map_running = True
+        try:
+            self._do_update_global_map()
+        finally:
+            self._global_map_running = False
+
+    def _do_update_global_map(self):
+        with self.lock:
             global_tiles = self.global_map_tiles.copy()
             global_labels = self.global_map_label_tiles.copy()
 
-        if FEATURES["GLOBAL_DAY_NIGHT"]:
-            for gy in range(2):
-                for gx in range(2):
-                    for service, tiles in (
-                        ("World_Imagery", global_tiles),
-                        ("Reference/World_Boundaries_and_Places", global_labels),
-                    ):
-                        url = f"https://server.arcgisonline.com/ArcGIS/rest/services/{service}/MapServer/tile/1/{gy}/{gx}"
-                        fname = os.path.join(TILE_CACHE_DIR, hashlib.md5(url.encode()).hexdigest() + ".png")
+        for gy in range(2):
+            for gx in range(2):
+                for service, tiles in (
+                    ("World_Imagery", global_tiles),
+                    ("Reference/World_Boundaries_and_Places", global_labels),
+                ):
+                    url = f"https://server.arcgisonline.com/ArcGIS/rest/services/{service}/MapServer/tile/1/{gy}/{gx}"
+                    fname = os.path.join(TILE_CACHE_DIR, hashlib.md5(url.encode()).hexdigest() + ".png")
+                    data = None
+                    try:
+                        if os.path.exists(fname):
+                            with open(fname, "rb") as f:
+                                data = f.read()
+                    except OSError:
+                        pass
+                    if data and not data.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")):
                         data = None
-                        try:
-                            if os.path.exists(fname):
-                                with open(fname, "rb") as f:
-                                    data = f.read()
-                            if data and not data.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")):
-                                data = None
-                            if not data:
-                                fetched = safe_fetch(url, timeout=8)
-                                if isinstance(fetched, bytes) and fetched.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")):
-                                    data = fetched
-                                    with open(fname, "wb") as f:
-                                        f.write(data)
-                        except OSError as e:
-                            print(f"Global map cache error: {e}")
-                        if data:
-                            tiles[(gx, gy)] = data
-            with self.lock:
-                self.global_map_tiles = global_tiles
-                self.global_map_label_tiles = global_labels
-                self.screen_dirty = True
+                    if not data:
+                        fetched = safe_fetch(url, timeout=8)
+                        if isinstance(fetched, bytes) and fetched.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")):
+                            data = fetched
+                            try:
+                                with open(fname, "wb") as f:
+                                    f.write(data)
+                            except OSError:
+                                pass
+                    if data:
+                        tiles[(gx, gy)] = data
+        with self.lock:
+            self.global_map_tiles = global_tiles
+            self.global_map_label_tiles = global_labels
+            self.screen_dirty = True
 
     # ── Quotes ────────────────────────────────────────────────────────────────
     def update_quotes(self):
@@ -1993,17 +2009,17 @@ def draw_global_day_night_widget(screen, state, fonts, x, y, w=440, h=260):
     scale_x = map_w / world_w
     scale_y = map_h / float(source_h)
 
-    src = pygame.Surface((512, 512))
+    src = pygame.Surface((512, 512), pygame.SRCALPHA)
     src.fill((220, 225, 230))
     for tiles in (state.global_map_tiles, state.global_map_label_tiles):
         for (gx, gy), blob in tiles.items():
             try:
                 src.blit(pygame.image.load(io.BytesIO(blob)).convert_alpha(), (gx * 256, gy * 256))
-            except Exception as e:
-                print(f"Global map draw error: {e}")
+            except Exception:
+                pass
     cropped = src.subsurface((0, source_y0, 512, source_h))
     scaled = pygame.transform.smoothscale(cropped, (map_w, map_h))
-    repeated = pygame.Surface((map_w * 2, map_h))
+    repeated = pygame.Surface((map_w * 2, map_h), pygame.SRCALPHA)
     repeated.blit(scaled, (0, 0))
     repeated.blit(scaled, (map_w, 0))
     crop_left = int(round(center_world_x * scale_x - map_w / 2)) % map_w
@@ -2689,7 +2705,7 @@ def draw_screen(screen, state, fonts, tick):
         if FEATURES["GLOBAL_DAY_NIGHT"]:
             global_y = forecast_y + 34 + 10 * row_h + 12
             draw_global_day_night_widget(
-                screen, state, fonts, forecast_x, global_y, w=520, h=214,
+                screen, state, fonts, forecast_x, global_y, w=520, h=226,
             )
 
         # Left-column dynamic layout — positions and heights computed by _left_column_layout()
@@ -2854,6 +2870,9 @@ def main():
     state.last_weather_upd = time.time()
     state.last_map_upd = time.time()
 
+    if FEATURES["GLOBAL_DAY_NIGHT"]:
+        state.last_global_map_upd = time.time()
+        _spawn("GLOBAL_MAP", state.update_global_map)
     _spawn_delayed(5, "MAP", state.update_map)
     if FEATURES["OSV_TIDES"] or FEATURES["COORDINATE_TIDES"]: _spawn_delayed(3, "TIDES", state.update_tides)
     if FEATURES["OSV_COUNT"]: _spawn_delayed(6, "OSV", state.update_osv)
@@ -2880,6 +2899,9 @@ def main():
         if now - state.last_map_upd > 60 and not state._map_running:
             state.last_map_upd = now
             _spawn("MAP", state.update_map)
+        if FEATURES["GLOBAL_DAY_NIGHT"] and now - state.last_global_map_upd > 60 and not state._global_map_running:
+            state.last_global_map_upd = now
+            _spawn("GLOBAL_MAP", state.update_global_map)
         if now - state.last_tide_upd > 300 and not state._tide_running and (FEATURES["OSV_TIDES"] or FEATURES["COORDINATE_TIDES"]):
             state.last_tide_upd = now
             _spawn("TIDES", state.update_tides)

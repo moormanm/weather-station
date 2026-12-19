@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from configparser import ConfigParser
 from unittest.mock import MagicMock, patch
@@ -250,6 +251,37 @@ class DayNightRenderingTests(unittest.TestCase):
                             self.assertLessEqual(abs(actual - expected), 5)
                     self.assertEqual(surface.get_at(screen.point((30, 30)))[:3], (7, 9, 11))
 
+    def test_global_map_renders_with_cocoa_surface_format(self):
+        state = ws.AppState()
+        tile = ws.pygame.Surface((256, 256))
+        tile.fill((65, 115, 180))
+        data = io.BytesIO()
+        ws.pygame.image.save(tile, data, "tile.png")
+        state.global_map_tiles = {(x, y): data.getvalue() for x in range(2) for y in range(2)}
+        real_surface = ws.pygame.Surface
+        screen = real_surface((520, 226))
+        font = ws.pygame.font.Font(None, 20)
+
+        def cocoa_surface(size, flags=0, *args, **kwargs):
+            if flags == 0 and not args and not kwargs:
+                return real_surface(size, 0, 32, (0xff0000, 0xff00, 0xff, 0xff000000))
+            return real_surface(size, flags, *args, **kwargs)
+
+        with (
+            patch.object(ws.pygame, "Surface", side_effect=cocoa_surface),
+            patch.object(ws, "_sun_subpoint_utc", return_value=(-23.4, 0)),
+            patch.object(ws, "LONGITUDE", 0),
+            patch.object(ws, "LATITUDE", 0),
+        ):
+            ws.draw_global_day_night_widget(screen, state, {"tiny": font}, 0, 0, 520, 226)
+        reference = real_surface((1, 1))
+        reference.fill((65, 115, 180))
+        tint = real_surface((1, 1), ws.pygame.SRCALPHA)
+        tint.fill((255, 248, 225, 42))
+        reference.blit(tint, (0, 0))
+        for actual, expected in zip(screen.get_at((331, 183))[:3], reference.get_at((0, 0))[:3]):
+            self.assertLessEqual(abs(actual - expected), 5)
+
     def test_global_map_centers_on_configured_longitude(self):
         state = ws.AppState()
         for x, color in enumerate(((180, 30, 30), (30, 180, 30))):
@@ -279,21 +311,21 @@ class DayNightRenderingTests(unittest.TestCase):
             patch.dict(ws.FEATURES, {"GLOBAL_DAY_NIGHT": True}),
             patch.object(ws, "safe_fetch", side_effect=lambda url, **kwargs: data.getvalue() if "/tile/1/" in url else None) as fetch,
         ):
-            state._do_update_map()
+            state.update_global_map()
             self.assertEqual(len(state.global_map_tiles), 4)
             self.assertEqual(len(state.global_map_label_tiles), 4)
             self.assertTrue(state.screen_dirty)
             self.assertEqual(sum("/tile/1/" in c.args[0] for c in fetch.call_args_list), 8)
             fetch.reset_mock()
-            state._do_update_map()
+            state.update_global_map()
             self.assertFalse(any("/tile/1/" in c.args[0] for c in fetch.call_args_list))
             with patch.object(ws.os.path, "exists", return_value=False), patch.object(ws, "safe_fetch", return_value=None):
-                state._do_update_map()
+                state.update_global_map()
             self.assertEqual(len(state.global_map_tiles), 4)
             self.assertEqual(len(state.global_map_label_tiles), 4)
             fetch.reset_mock()
             with patch.dict(ws.FEATURES, {"GLOBAL_DAY_NIGHT": False}):
-                state._do_update_map()
+                state.update_global_map()
             self.assertFalse(any("/tile/1/" in c.args[0] for c in fetch.call_args_list))
 
     def test_invalid_global_tiles_are_not_cached(self):
@@ -304,10 +336,74 @@ class DayNightRenderingTests(unittest.TestCase):
             patch.dict(ws.FEATURES, {"GLOBAL_DAY_NIGHT": True}),
             patch.object(ws, "safe_fetch", return_value=b"not an image"),
         ):
-            state._do_update_map()
+            state.update_global_map()
             self.assertFalse(state.global_map_tiles)
             self.assertFalse(state.global_map_label_tiles)
             self.assertEqual(list(pathlib.Path(directory).iterdir()), [])
+
+    def test_global_tile_cache_read_error_falls_back_to_download(self):
+        state = ws.AppState()
+        real_open = open
+
+        def open_file(path, mode):
+            if mode == "rb":
+                raise PermissionError("test cache error")
+            return real_open(path, mode)
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(ws, "TILE_CACHE_DIR", directory),
+            patch.dict(ws.FEATURES, {"GLOBAL_DAY_NIGHT": True}),
+            patch.object(ws.os.path, "exists", return_value=True),
+            patch("builtins.open", side_effect=open_file),
+            patch.object(ws, "safe_fetch", return_value=b"\x89PNG\r\n\x1a\nimage"),
+        ):
+            state.update_global_map()
+            self.assertEqual(len(state.global_map_tiles), 4)
+
+    def test_invalid_global_tile_does_not_prevent_rendering(self):
+        state = ws.AppState()
+        state.global_map_tiles[(0, 0)] = b"invalid"
+        surface = ws.pygame.Surface((520, 214))
+        ws.draw_global_day_night_widget(
+            surface, state, {"tiny": ws.pygame.font.Font(None, 20)}, 0, 0, 520, 214
+        )
+        self.assertNotEqual(surface.get_at((100, 100))[:3], (0, 0, 0))
+
+    def test_global_tiles_load_while_main_map_is_blocked(self):
+        state = ws.AppState()
+        tile = ws.pygame.Surface((256, 256))
+        data = io.BytesIO()
+        ws.pygame.image.save(tile, data, "tile.png")
+        blocked, release = threading.Event(), threading.Event()
+
+        def fetch(url, **kwargs):
+            if "/tile/1/" in url:
+                return data.getvalue()
+            if not blocked.is_set():
+                blocked.set()
+                release.wait(5)
+            return None
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(ws, "TILE_CACHE_DIR", directory),
+            patch.dict(ws.FEATURES, {"GLOBAL_DAY_NIGHT": True}),
+            patch.object(ws, "safe_fetch", side_effect=fetch),
+        ):
+            worker = threading.Thread(target=state.update_map, daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(blocked.wait(5))
+                state.screen_dirty = False
+                state.update_global_map()
+                self.assertTrue(worker.is_alive())
+                self.assertEqual(len(state.global_map_tiles), 4)
+                self.assertTrue(state.screen_dirty)
+            finally:
+                release.set()
+                worker.join(5)
+            self.assertFalse(worker.is_alive())
 
     def test_global_terminator_connects_at_polar_tangent(self):
         fonts = {"tiny": ws.pygame.font.Font(None, 20)}
@@ -368,8 +464,8 @@ class DayNightRenderingTests(unittest.TestCase):
             rectangles = [call.args[2] for call in rect.call_args_list]
             self.assertIn((1360, 140, 520, 634), rectangles)
             if enabled:
-                widget.assert_called_once_with(screen, state, fonts, 1360, 786, w=520, h=214)
-                self.assertLessEqual(786 + 214, ws._COL_Y_BOT)
+                widget.assert_called_once_with(screen, state, fonts, 1360, 786, w=520, h=226)
+                self.assertLessEqual(786 + 226, ws.SCREEN_H - 68)
             else:
                 widget.assert_not_called()
 
@@ -597,6 +693,21 @@ class DisplayScalingTests(unittest.TestCase):
 
 
 class ScreenInvalidationTests(unittest.TestCase):
+    def test_world_map_worker_starts_only_when_enabled(self):
+        for enabled in (False, True):
+            with (
+                self.subTest(enabled=enabled),
+                patch.dict(os.environ, {"SDL_VIDEODRIVER": "dummy"}),
+                patch.dict(ws.FEATURES, {key: key == "GLOBAL_DAY_NIGHT" and enabled for key in ws.FEATURES}),
+                patch.object(ws, "_fullscreen_size", return_value=(1920, 1080)),
+                patch.object(ws.threading, "Thread") as threads,
+                patch.object(ws.pygame.event, "get", return_value=[ws.pygame.event.Event(ws.pygame.QUIT)]),
+                self.assertRaises(SystemExit),
+            ):
+                ws.main()
+            sources = [c.kwargs["args"][1] for c in threads.call_args_list if c.kwargs.get("args")]
+            self.assertEqual("GLOBAL_MAP" in sources, enabled)
+
     def test_redraw_is_skipped_until_state_or_display_time_changes(self):
         state = ws.AppState()
         state.started_at = 0
