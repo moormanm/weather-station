@@ -2418,6 +2418,9 @@ def draw_hourly_precip_widget(screen, state, fonts, x, y, w=440, h=200):
 
     slot_w = chart_w / max(1, n)
     bar_w = max(8, min(18, int(slot_w * 0.36)))
+    label_font = fonts.get("rain_label", fonts["tiny"])
+    label_h = label_font.render("100%", True, TEXT_BRIGHT).get_height()
+    labels = []
 
     for i in range(1, n):
         gx = chart_x + int(i * slot_w)
@@ -2429,32 +2432,37 @@ def draw_hourly_precip_widget(screen, state, fonts, x, y, w=440, h=200):
         om_py = _py(pct)
         om_h = max(1, chart_y + chart_h - om_py)
         om_x = cx - bar_w - 2
-        _Draw.rect(screen, TEXT_BRIGHT, (om_x, om_py, bar_w, om_h), border_radius=3)
-        om_lbl_y = max(chart_y + 10, om_py - 2)
+        _Draw.rect(screen, TEXT_BRIGHT, (om_x, om_py, bar_w, om_h), border_radius=min(3, om_h // 2))
+        om_lbl_y = max(chart_y + label_h, min(chart_y + chart_h - 2, om_py - 2))
 
         if s_times[i] in nws_by_time:
             n_pct = nws_by_time[s_times[i]]
             nws_py = _py(n_pct)
             nws_h = max(1, chart_y + chart_h - nws_py)
             nws_x = cx + 2
-            _Draw.rect(screen, (128, 102, 34), (nws_x, nws_py, bar_w, nws_h), border_radius=3)
-            _Draw.rect(screen, GOLD, (nws_x, nws_py, bar_w, nws_h), 1, border_radius=3)
-            nws_lbl_y = max(chart_y + 10, nws_py - 2)
+            _Draw.rect(screen, (128, 102, 34), (nws_x, nws_py, bar_w, nws_h), border_radius=min(3, nws_h // 2))
+            _Draw.rect(screen, GOLD, (nws_x, nws_py, bar_w, nws_h), 1, border_radius=min(3, nws_h // 2))
+            nws_lbl_y = max(chart_y + label_h, min(chart_y + chart_h - 2, nws_py - 2))
 
-            if round(pct) and round(n_pct) and abs(om_lbl_y - nws_lbl_y) < 12:
+            if round(pct) and round(n_pct) and abs(om_lbl_y - nws_lbl_y) < label_h + 2:
                 if om_py <= nws_py:
-                    draw_text(screen, f"{int(round(pct))}%", fonts["tiny"], TEXT_BRIGHT, om_x + bar_w // 2, om_py - 2, anchor="midbottom")
-                    draw_text(screen, f"{int(round(n_pct))}%", fonts["tiny"], GOLD, nws_x + bar_w // 2, nws_py + 6, anchor="midtop")
+                    nws_lbl_y = max(nws_lbl_y, chart_y + 2 * label_h + 2)
+                    om_lbl_y = min(om_lbl_y, nws_lbl_y - label_h - 2)
                 else:
-                    draw_text(screen, f"{int(round(pct))}%", fonts["tiny"], TEXT_BRIGHT, om_x + bar_w // 2, om_py + 6, anchor="midtop")
-                    draw_text(screen, f"{int(round(n_pct))}%", fonts["tiny"], GOLD, nws_x + bar_w // 2, nws_py - 2, anchor="midbottom")
-            else:
-                if round(pct):
-                    draw_text(screen, f"{int(round(pct))}%", fonts["tiny"], TEXT_BRIGHT, om_x + bar_w // 2, om_lbl_y, anchor="midbottom")
-                if round(n_pct):
-                    draw_text(screen, f"{int(round(n_pct))}%", fonts["tiny"], GOLD, nws_x + bar_w // 2, nws_lbl_y, anchor="midbottom")
+                    om_lbl_y = max(om_lbl_y, chart_y + 2 * label_h + 2)
+                    nws_lbl_y = min(nws_lbl_y, om_lbl_y - label_h - 2)
+            if round(pct):
+                labels.append((f"{int(round(pct))}%", TEXT_BRIGHT, cx, om_lbl_y))
+            if round(n_pct):
+                labels.append((f"{int(round(n_pct))}%", GOLD, cx, nws_lbl_y))
         elif round(pct):
-            draw_text(screen, f"{int(round(pct))}%", fonts["tiny"], TEXT_BRIGHT, om_x + bar_w // 2, om_lbl_y, anchor="midbottom")
+            labels.append((f"{int(round(pct))}%", TEXT_BRIGHT, cx, om_lbl_y))
+
+    for label, color, cx, label_y in labels:
+        rect = label_font.render(label, True, color).get_rect(midbottom=(cx, label_y))
+        _Draw.rect(screen, PANEL, rect, border_radius=2)
+    for label, color, cx, label_y in labels:
+        draw_text(screen, label, label_font, color, cx, label_y, anchor="midbottom")
 
     hour_y = chart_y + chart_h + 2
     for i in range(n):
@@ -2465,13 +2473,13 @@ def draw_hourly_precip_widget(screen, state, fonts, x, y, w=440, h=200):
                   chart_x + int((i + 0.5) * slot_w), hour_y, anchor="midtop")
 
     if show_alt:
-        legend_x = x + 300
-        legend_y = y + 20
-        legend_gap = 24
+        legend_x = x + w - 300
+        legend_y = y + 4
         _Draw.line(screen, TEXT_BRIGHT, (legend_x, legend_y + 8), (legend_x + 18, legend_y + 8), 3)
         draw_text(screen, "Open-Meteo", fonts["tiny"], TEXT_DIM, legend_x + 22, legend_y, anchor="topleft")
-        _Draw.line(screen, GOLD, (legend_x, legend_y + 8 + legend_gap), (legend_x + 18, legend_y + 8 + legend_gap), 3)
-        draw_text(screen, "NWS", fonts["tiny"], TEXT_DIM, legend_x + 22, legend_y + legend_gap, anchor="topleft")
+        legend_x = x + w - 140
+        _Draw.line(screen, GOLD, (legend_x, legend_y + 8), (legend_x + 18, legend_y + 8), 3)
+        draw_text(screen, "NWS", fonts["tiny"], TEXT_DIM, legend_x + 22, legend_y, anchor="topleft")
 
 
 def draw_potomac_widget(screen, state, fonts, x, y, w=440, h=200):
@@ -2859,6 +2867,7 @@ def main():
         "medium": _RenderFont(regular_font_path, 40, screen.scale),
         "small":  _RenderFont(regular_font_path, 30, screen.scale),
         "tiny":   _RenderFont(regular_font_path, 20, screen.scale),
+        "rain_label": _RenderFont(regular_font_path, 18, screen.scale),
         "pressure_label": _RenderFont(regular_font_path, 18, screen.scale),
         "global_day_night": _RenderFont(pygame.font.match_font("dejavusans"), 20, screen.scale),
         "sensor": _RenderFont(regular_font_path, 12, screen.scale),

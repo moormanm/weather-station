@@ -1574,6 +1574,8 @@ class ForecastTableTests(unittest.TestCase):
                     self.assertEqual(label.args[3], ws.GOLD)
 
     def test_rain_widget_draws_bars_again(self):
+        ws.pygame.font.init()
+        font = ws.pygame.font.Font(None, 20)
         with (
             patch.dict(ws.FEATURES, {"ALT_PREDICTIONS": False}),
             patch.object(ws, "_hourly_series", return_value=(
@@ -1584,11 +1586,13 @@ class ForecastTableTests(unittest.TestCase):
             patch.object(ws._Draw, "line"),
         ):
             ws.draw_hourly_precip_widget(
-                MagicMock(), ws.AppState(), {"tiny": MagicMock(), "small": MagicMock()}, 80, 310
+                MagicMock(), ws.AppState(), {"tiny": font, "small": font}, 80, 310
             )
-        self.assertEqual(rect.call_count, 3)
+        self.assertEqual([c.args[1] for c in rect.call_args_list].count(ws.TEXT_BRIGHT), 2)
 
     def test_rain_widget_hides_zero_labels_for_both_sources(self):
+        ws.pygame.font.init()
+        font = ws.pygame.font.Font(None, 20)
         times = [f"2026-12-04T{hour:02}:00" for hour in range(8, 13)]
         for show_alt in (False, True):
             with (
@@ -1603,7 +1607,7 @@ class ForecastTableTests(unittest.TestCase):
                 patch.object(ws._Draw, "line") as line,
             ):
                 ws.draw_hourly_precip_widget(
-                    MagicMock(), ws.AppState(), {"tiny": MagicMock(), "small": MagicMock()}, 80, 310
+                    MagicMock(), ws.AppState(), {"tiny": font, "small": font}, 80, 310
                 )
             labels = [c for c in text.call_args_list if c.args[1].endswith("%")]
             self.assertEqual([c.args[1] for c in labels],
@@ -1613,12 +1617,14 @@ class ForecastTableTests(unittest.TestCase):
                              [ws.GOLD, ws.TEXT_BRIGHT, ws.TEXT_BRIGHT, ws.GOLD, ws.GOLD]
                              if show_alt else [ws.TEXT_BRIGHT, ws.TEXT_BRIGHT])
             self.assertEqual([c.args[1] for c in rect.call_args_list].count(ws.TEXT_BRIGHT), 5)
-            self.assertEqual(rect.call_count, 16 if show_alt else 6)
+            self.assertEqual(rect.call_count, 21 if show_alt else 8)
             if show_alt:
                 self.assertEqual([c.args[1] for c in rect.call_args_list].count(ws.GOLD), 5)
                 self.assertTrue(any(c.args[1] == ws.TEXT_BRIGHT and c.args[-1] == 3 for c in line.call_args_list))
 
     def test_rain_axis_labels_all_eight_bar_groups(self):
+        ws.pygame.font.init()
+        font = ws.pygame.font.Font(None, 20)
         times = [f"2026-12-04T{hour:02}:00" for hour in range(8, 16)]
         with (
             patch.dict(ws.FEATURES, {"ALT_PREDICTIONS": False}),
@@ -1628,13 +1634,72 @@ class ForecastTableTests(unittest.TestCase):
             patch.object(ws._Draw, "line"),
         ):
             ws.draw_hourly_precip_widget(
-                MagicMock(), ws.AppState(), {"tiny": MagicMock(), "small": MagicMock()}, 80, 310
+                MagicMock(), ws.AppState(), {"tiny": font, "small": font}, 80, 310
             )
         labels = [c for c in text.call_args_list if c.kwargs.get("anchor") == "midtop"]
         self.assertEqual([c.args[1] for c in labels],
                          ["8a", "9a", "10a", "11a", "12p", "1p", "2p", "3p"])
         self.assertEqual([c.args[4] for c in labels],
                          [90 + int((i + 0.5) * 418 / 8) for i in range(8)])
+
+    def test_rain_values_stay_clear_of_each_other_and_axis(self):
+        ws.pygame.font.init()
+        font_path = os.path.join(os.path.dirname(ws.__file__), "assets", "LiberationSans-Regular.ttf")
+        times = [f"2026-12-04T{hour:02}:00" for hour in range(8, 16)]
+        forecasts = (
+            ([1, 1, 3, 1, 1, 2, 2, 3], [1, 1, 1, 1, 1, 2, 1, 2]),
+            ([100] * 8, [100] * 8),
+            ([1, 20, 50, 80, 99, 2, 70, 40], [3, 21, 48, 78, 100, 4, 60, 42]),
+        )
+        for scale in (0.5, 1, 1.5, 2):
+            screen = ws._RenderSurface(
+                ws.pygame.Surface((round(600 * scale), round(500 * scale))), (600, 500)
+            )
+            fonts = {"tiny": ws._RenderFont(font_path, 20, scale),
+                     "rain_label": ws._RenderFont(font_path, 18, scale)}
+            for height in (150, 200, 400):
+                for om, nws in forecasts:
+                    with (
+                        self.subTest(scale=scale, height=height, om=om),
+                        patch.dict(ws.FEATURES, {"ALT_PREDICTIONS": True}),
+                        patch.object(ws, "_hourly_series", side_effect=[(times, om), (times, nws)]),
+                        patch.object(ws, "draw_text", wraps=ws.draw_text) as text,
+                    ):
+                        ws.draw_hourly_precip_widget(screen, ws.AppState(), fonts, 80, 40, h=height)
+                    value_rects, other_rects = [], []
+                    for call in text.call_args_list:
+                        _, label, font, color, x, y = call.args
+                        image = font.render(label, True, color)
+                        logical = image.get_rect(**{call.kwargs.get("anchor", "topleft"): (x, y)})
+                        rect = ws.pygame.Rect(screen.point(logical.topleft), image.surface.get_size())
+                        (value_rects if label.endswith("%") else other_rects).append(rect)
+                    self.assertEqual(len(value_rects), 16)
+                    for i, rect in enumerate(value_rects):
+                        self.assertGreaterEqual(rect.top, screen.point((0, 40 + 34))[1])
+                        self.assertLessEqual(rect.bottom, screen.point((0, 40 + height - 24))[1])
+                        self.assertFalse(any(rect.colliderect(other) for other in value_rects[i + 1:] + other_rects))
+
+    def test_short_rain_bars_do_not_extend_into_axis(self):
+        ws.pygame.font.init()
+        font_path = os.path.join(os.path.dirname(ws.__file__), "assets", "LiberationSans-Regular.ttf")
+        times = [f"2026-12-04T{hour:02}:00" for hour in range(8, 16)]
+        for scale in (1, 2, 3):
+            with self.subTest(scale=scale):
+                surface = ws.pygame.Surface((600 * scale, 300 * scale))
+                screen = ws._RenderSurface(surface, (600, 300))
+                fonts = {"tiny": ws._RenderFont(font_path, 20, scale),
+                         "rain_label": ws._RenderFont(font_path, 18, scale)}
+                with (
+                    patch.dict(ws.FEATURES, {"ALT_PREDICTIONS": True}),
+                    patch.object(ws, "_hourly_series", side_effect=[(times, [1] * 8), (times, [1] * 8)]),
+                ):
+                    ws.draw_hourly_precip_widget(screen, ws.AppState(), fonts, 80, 40, h=230)
+                bar_x = 90 + int(0.5 * 418 / 8) + 2
+                area = ws.pygame.Rect(*screen.point((bar_x, 40 + 230 - 24 + 1)),
+                                      *screen.point((18, 8)))
+                self.assertFalse(any(surface.get_at((x, y))[:3] == ws.GOLD
+                                     for x in range(area.left, area.right)
+                                     for y in range(area.top, area.bottom)))
 
 
 class LiveSensorTests(unittest.TestCase):
