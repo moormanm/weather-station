@@ -69,6 +69,12 @@ WIND_WIDGET_RADIUS = 42
 TRAIN_UPDATE_INTERVAL_S = 30
 MARC_POSITION_URL = "https://mdotmta-gtfs-rt.s3.amazonaws.com/MARC+RT/marc-vp.pb"
 MARC_MAX_AGE_S = 120
+IMPORTANT_RAIL_LOCATIONS = (
+    ("Washington Union Station", 38.8977, -77.0064),
+    ("Harrisburg Transportation Center", 40.2619, -76.8817),
+    ("Philadelphia 30th Street Station", 39.9557, -75.1820),
+)
+HALETHORPE_STATION = (39.2370584, -76.6913061)
 SELF_UPDATE_INTERVAL_S = config.getint("GENERAL", "SELF_UPDATE_INTERVAL_S", fallback=6 * 3600)
 SELF_UPDATE_TIMEOUT_S = 120
 
@@ -153,6 +159,15 @@ def _distance_miles(first, second):
         * math.sin(dlon / 2) ** 2
     )
     return 3958.8 * 2 * math.asin(math.sqrt(a))
+
+
+def _bearing_degrees(first, second):
+    lat1, lon1 = map(math.radians, first)
+    lat2, lon2 = map(math.radians, second)
+    dlon = lon2 - lon1
+    y = math.sin(dlon) * math.cos(lat2)
+    x = math.cos(lat1) * math.sin(lat2) - math.sin(lat1) * math.cos(lat2) * math.cos(dlon)
+    return (math.degrees(math.atan2(y, x)) + 360) % 360
 
 
 def _fetch_transitdocs_json(path):
@@ -1685,8 +1700,24 @@ def draw_map(screen, state, fonts, mx, my, mw, mh, train_ui):
         station_y = int(round(map_cy + station_yw - map_world_y))
         if not (0 <= station_x < MAP_SURFACE_W and 0 <= station_y < MAP_SURFACE_H):
             continue
-        pygame.draw.circle(tile_surf, (95, 112, 132), (station_x, station_y), 4)
-        pygame.draw.circle(tile_surf, TEXT_BRIGHT, (station_x, station_y), 4, 1)
+        pygame.draw.circle(tile_surf, (12, 20, 24), (station_x, station_y), 5)
+        pygame.draw.circle(tile_surf, (255, 255, 255), (station_x, station_y), 3)
+
+    for _, lat, lon in IMPORTANT_RAIL_LOCATIONS:
+        location_xw, location_yw = _world_px(lat, lon, zoom)
+        location_x = int(round(map_cx + location_xw - map_world_x))
+        location_y = int(round(map_cy + location_yw - map_world_y))
+        if not (0 <= location_x < MAP_SURFACE_W and 0 <= location_y < MAP_SURFACE_H):
+            continue
+        star_points = [
+            (
+                location_x + math.cos(math.radians(-90 + i * 36)) * (13 if i % 2 == 0 else 6),
+                location_y + math.sin(math.radians(-90 + i * 36)) * (13 if i % 2 == 0 else 6),
+            )
+            for i in range(10)
+        ]
+        pygame.draw.polygon(tile_surf, (255, 255, 255), star_points)
+        pygame.draw.polygon(tile_surf, (12, 20, 24), star_points, 2)
 
     for train in state.train_positions:
         if not _train_is_visible(train, train_ui):
@@ -2032,6 +2063,136 @@ def draw_train_panel(screen, state, fonts, train_ui, x=1480, y=130, w=380, h=820
             screen, "Pages change every 10 seconds",
             fonts["compact"], TEXT_DIM, x + 16, y + h - 30,
         )
+
+
+def draw_halethorpe_train_opportunities(
+    screen, state, fonts, military_time=False, x=1480, y=960, w=380, h=108
+):
+    """Show scheduled or live-position estimates for MARC trains at Halethorpe."""
+    panel = pygame.Rect(x, y, w, h)
+    pygame.draw.rect(screen, PANEL, panel, border_radius=10)
+    pygame.draw.rect(screen, (48, 64, 82), panel, 1, border_radius=10)
+    draw_text(
+        screen, "NEXT MARC AT HALETHORPE",
+        fonts["compact_bold"], TEXT_BRIGHT, x + 12, y + 8,
+    )
+    pygame.draw.line(screen, (48, 64, 82), (x + 12, y + 30), (x + w - 12, y + 30), 1)
+
+    if not state.train_data_loaded:
+        message = "Train data unavailable" if state.train_error else "Loading train data..."
+        draw_text(screen, message, fonts["compact"], GOLD, x + 12, y + 42)
+        return
+
+    station_codes = set()
+    for station in state.train_stations:
+        try:
+            is_halethorpe = (
+                "halethorpe" in str(station.get("name") or "").casefold()
+                or _distance_miles(
+                    (float(station["lat"]), float(station["lon"])),
+                    HALETHORPE_STATION,
+                ) <= 0.35
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+        code = str(station.get("code") or "").strip().upper()
+        if is_halethorpe and code:
+            station_codes.add(code)
+
+    now = time.time()
+    arrivals = []
+    for train in state.train_positions:
+        raw = train.get("raw")
+        if not isinstance(raw, dict) or str(raw.get("railroad") or "").upper() != "MARC":
+            continue
+        for stop in raw.get("stops") or []:
+            if not isinstance(stop, dict) or stop.get("canceled"):
+                continue
+            code = str(stop.get("code") or "").strip().upper()
+            if code not in station_codes:
+                continue
+            try:
+                arrival_time = float(stop.get("sched_arrive") or stop.get("sched_depart"))
+            except (TypeError, ValueError):
+                break
+            if math.isfinite(arrival_time) and now - 120 <= arrival_time <= now + 12 * 3600:
+                arrivals.append((arrival_time, train))
+            break
+
+    is_estimate = not arrivals
+    if is_estimate:
+        for train in state.train_positions:
+            raw = train.get("raw")
+            if not isinstance(raw, dict) or str(raw.get("railroad") or "").upper() != "MARC":
+                continue
+            location = raw.get("location")
+            if isinstance(location, dict) and location.get("heading") is None:
+                continue
+            try:
+                speed = float(train["speed"])
+                bearing = float(train["bearing"])
+                distance = _distance_miles(
+                    (train["lat"], train["lon"]), HALETHORPE_STATION
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not all(math.isfinite(value) for value in (speed, bearing, distance)):
+                continue
+
+            if distance <= 0.2:
+                eta_minutes = 0
+            else:
+                if distance > 8 or speed < 5:
+                    continue
+                heading_to_station = _bearing_degrees(
+                    (train["lat"], train["lon"]), HALETHORPE_STATION
+                )
+                angle = abs((bearing - heading_to_station + 180) % 360 - 180)
+                cross_track = distance * abs(math.sin(math.radians(angle)))
+                if angle > 35 or cross_track > 1.5:
+                    continue
+                along_track = distance * math.cos(math.radians(angle))
+                eta_minutes = along_track / speed * 60
+                if not 0 < eta_minutes <= 90:
+                    continue
+            arrivals.append((now + eta_minutes * 60, train))
+
+    arrivals.sort(key=lambda item: item[0])
+    unique_arrivals = []
+    seen_trains = set()
+    for arrival_time, train in arrivals:
+        key = (str(train.get("number") or "?"), str(train.get("destination") or ""))
+        if key not in seen_trains:
+            seen_trains.add(key)
+            unique_arrivals.append((arrival_time, train))
+    arrivals = unique_arrivals
+    if not arrivals:
+        draw_text(screen, "No MARC trains approaching", fonts["compact"], TEXT_DIM, x + 12, y + 42)
+        return
+
+    draw_text(
+        screen, "LIVE ESTIMATE" if is_estimate else "SCHEDULED",
+        fonts["tiny"], GOLD if is_estimate else TEXT_DIM, x + w - 12, y + 10,
+        anchor="topright",
+    )
+    time_format = "%H:%M" if military_time else "%-I:%M %p"
+    for i, (arrival_time, train) in enumerate(arrivals[:3]):
+        row_y = y + 36 + i * 22
+        arrival = datetime.fromtimestamp(arrival_time)
+        minutes = math.ceil((arrival_time - now) / 60)
+        countdown = "now" if minutes <= 0 else f"in {minutes}m"
+        if is_estimate:
+            countdown = f"~{countdown}"
+        time_label = arrival.strftime(time_format)
+        if is_estimate:
+            time_label = f"~{time_label}"
+        route = _fit_text(
+            f"MARC {train.get('number') or '?'} to {train.get('destination') or 'Unknown'}",
+            fonts["compact"], w - 170,
+        )
+        draw_text(screen, time_label, fonts["compact"], TEXT_BRIGHT, x + 12, row_y)
+        draw_text(screen, route, fonts["compact"], TEXT_DIM, x + 96, row_y)
+        draw_text(screen, countdown, fonts["compact"], ACCENT, x + w - 12, row_y, anchor="topright")
 
 
 def _train_detail_lines(train, font, max_width):
@@ -2527,7 +2688,7 @@ def _hourly_series(hourly, key, n=8):
 
 
 def draw_hourly_widget(screen, state, fonts, x, y, w=440, h=200, military_time=False):
-    """8-hour temperature chart with Open-Meteo (cyan) and NWS (gold) overlaid."""
+    """8-hour temperature chart with Open-Meteo (white) and NWS (gold) overlaid."""
     TITLE_H = 24
     PAD_L = 10
     PAD_R = 12
@@ -2563,8 +2724,10 @@ def draw_hourly_widget(screen, state, fonts, x, y, w=440, h=200, military_time=F
     chart_y = panel_y + PAD_TOP
     chart_w = w - PAD_L - PAD_R
     chart_h = panel_h - PAD_TOP - PAD_BOT
+    label_font = fonts.get("chart_label", fonts["tiny"])
+    label_h = label_font.render("-100°", True, TEXT_BRIGHT).get_height()
 
-    if chart_h < 40:
+    if chart_h < max(40, 2 * label_h + 2 if show_alt and nws_times else label_h):
         draw_text(screen, "Panel too small", fonts["tiny"], TEXT_DIM,
                   x + w // 2, panel_y + panel_h // 2, anchor="center")
         return
@@ -2591,7 +2754,7 @@ def draw_hourly_widget(screen, state, fonts, x, y, w=440, h=200, military_time=F
 
     om_pts = [(_cx(i), _ty(s_temps[i])) for i in range(n)]
     if len(om_pts) >= 2:
-        pygame.draw.lines(screen, ACCENT, False, om_pts, 2)
+        pygame.draw.lines(screen, TEXT_BRIGHT, False, om_pts, 2)
 
     nws_idx = {t: v for t, v in zip(nws_times, nws_temps)}
     if show_alt and len(nws_times) >= 2:
@@ -2599,8 +2762,9 @@ def draw_hourly_widget(screen, state, fonts, x, y, w=440, h=200, military_time=F
         if len(nws_pts) >= 2:
             pygame.draw.lines(screen, GOLD, False, nws_pts, 2)
 
+    labels = []
     for i, (px, om_py) in enumerate(om_pts):
-        pygame.draw.circle(screen, ACCENT, (px, om_py), 4 if i == 0 else 3)
+        pygame.draw.circle(screen, TEXT_BRIGHT, (px, om_py), 4 if i == 0 else 3)
 
         has_nws = s_times[i] in nws_idx
         nws_py = _ty(nws_idx[s_times[i]]) if has_nws else None
@@ -2608,29 +2772,29 @@ def draw_hourly_widget(screen, state, fonts, x, y, w=440, h=200, military_time=F
             pygame.draw.circle(screen, GOLD, (px, nws_py), 4 if i == 0 else 3)
 
         om_lbl = f"{round(s_temps[i])}\u00b0"
+        om_lbl_y = max(chart_y + label_h, min(chart_y + chart_h - 2, om_py - 4))
         if show_alt and has_nws:
             nws_lbl = f"{round(nws_idx[s_times[i]])}\u00b0"
-            if abs(om_py - nws_py) < 14:
+            nws_lbl_y = max(chart_y + label_h, min(chart_y + chart_h - 2, nws_py - 4))
+            if abs(om_lbl_y - nws_lbl_y) < label_h + 2:
                 if om_py <= nws_py:
-                    draw_text(screen, om_lbl, fonts["tiny"], ACCENT, px, om_py - 4, anchor="midbottom")
-                    draw_text(screen, nws_lbl, fonts["tiny"], GOLD, px, nws_py + 6, anchor="midtop")
+                    nws_lbl_y = max(nws_lbl_y, chart_y + 2 * label_h + 2)
+                    om_lbl_y = min(om_lbl_y, nws_lbl_y - label_h - 2)
                 else:
-                    draw_text(screen, om_lbl, fonts["tiny"], ACCENT, px, om_py + 6, anchor="midtop")
-                    draw_text(screen, nws_lbl, fonts["tiny"], GOLD, px, nws_py - 4, anchor="midbottom")
-            else:
-                if om_py - chart_y < 14:
-                    draw_text(screen, om_lbl, fonts["tiny"], ACCENT, px, om_py + 6, anchor="midtop")
-                else:
-                    draw_text(screen, om_lbl, fonts["tiny"], ACCENT, px, om_py - 4, anchor="midbottom")
-                if nws_py - chart_y < 14:
-                    draw_text(screen, nws_lbl, fonts["tiny"], GOLD, px, nws_py + 6, anchor="midtop")
-                else:
-                    draw_text(screen, nws_lbl, fonts["tiny"], GOLD, px, nws_py - 4, anchor="midbottom")
-        else:
-            if om_py - chart_y < 14:
-                draw_text(screen, om_lbl, fonts["tiny"], ACCENT, px, om_py + 6, anchor="midtop")
-            else:
-                draw_text(screen, om_lbl, fonts["tiny"], ACCENT, px, om_py - 4, anchor="midbottom")
+                    om_lbl_y = max(om_lbl_y, chart_y + 2 * label_h + 2)
+                    nws_lbl_y = min(nws_lbl_y, om_lbl_y - label_h - 2)
+            labels.append((nws_lbl, GOLD, px, nws_lbl_y))
+        labels.append((om_lbl, TEXT_BRIGHT, px, om_lbl_y))
+
+    label_rects = []
+    for label, color, px, label_y in labels:
+        image = label_font.render(label, True, color)
+        rect = image.get_rect(midbottom=(px, label_y))
+        rect.clamp_ip(pygame.Rect(x + 4, chart_y, w - 8, chart_h))
+        label_rects.append((label, color, rect))
+        pygame.draw.rect(screen, PANEL, rect, border_radius=2)
+    for label, color, rect in label_rects:
+        draw_text(screen, label, label_font, color, rect.midbottom[0], rect.midbottom[1], anchor="midbottom")
 
     hour_y = chart_y + chart_h + 1
     for i, t_str in enumerate(s_times):
@@ -2638,20 +2802,22 @@ def draw_hourly_widget(screen, state, fonts, x, y, w=440, h=200, military_time=F
         ampm = "a" if hr < 12 else "p"
         h12 = hr % 12 or 12
         label = f"{hr:02d}" if military_time else f"{h12}{ampm}"
-        draw_text(screen, label, fonts["tiny"], TEXT_DIM, _cx(i), hour_y, anchor="midtop")
+        half_w = (fonts["tiny"].render(label, True, TEXT_DIM).get_width() + 1) // 2
+        draw_text(screen, label, fonts["tiny"], TEXT_DIM,
+                  max(x + half_w, min(x + w - half_w, _cx(i))), hour_y, anchor="midtop")
 
     if show_alt:
-        legend_x = x + 300
-        legend_y = y + 20
-        legend_gap = 24
-        pygame.draw.line(screen, ACCENT, (legend_x, legend_y + 8), (legend_x + 18, legend_y + 8), 3)
+        legend_y = y + 4
+        legend_x = x + w - 255
+        pygame.draw.line(screen, TEXT_BRIGHT, (legend_x, legend_y + 8), (legend_x + 18, legend_y + 8), 3)
         draw_text(screen, "Open-Meteo", fonts["tiny"], TEXT_DIM, legend_x + 22, legend_y, anchor="topleft")
-        pygame.draw.line(screen, GOLD, (legend_x, legend_y + 8 + legend_gap), (legend_x + 18, legend_y + 8 + legend_gap), 3)
-        draw_text(screen, "NWS", fonts["tiny"], TEXT_DIM, legend_x + 22, legend_y + legend_gap, anchor="topleft")
+        legend_x = x + w - 72
+        pygame.draw.line(screen, GOLD, (legend_x, legend_y + 8), (legend_x + 18, legend_y + 8), 3)
+        draw_text(screen, "NWS", fonts["tiny"], TEXT_DIM, legend_x + 22, legend_y, anchor="topleft")
 
 
 def draw_hourly_precip_widget(screen, state, fonts, x, y, w=440, h=200, military_time=False):
-    """8-hour precipitation chance chart with Open-Meteo (cyan) and NWS (gold) overlaid."""
+    """8-hour precipitation chance chart with Open-Meteo (white) and NWS (gold) overlaid."""
     TITLE_H = 24
     PAD_L = 10
     PAD_R = 12
@@ -2702,6 +2868,9 @@ def draw_hourly_precip_widget(screen, state, fonts, x, y, w=440, h=200, military
 
     slot_w = chart_w / max(1, n)
     bar_w = max(8, min(18, int(slot_w * 0.36)))
+    label_font = fonts.get("chart_label", fonts["tiny"])
+    label_h = label_font.render("100%", True, TEXT_BRIGHT).get_height()
+    labels = []
 
     for i in range(1, n):
         gx = chart_x + int(i * slot_w)
@@ -2713,49 +2882,55 @@ def draw_hourly_precip_widget(screen, state, fonts, x, y, w=440, h=200, military
         om_py = _py(pct)
         om_h = max(1, chart_y + chart_h - om_py)
         om_x = cx - bar_w - 2
-        pygame.draw.rect(screen, (56, 102, 160), (om_x, om_py, bar_w, om_h), border_radius=3)
-        pygame.draw.rect(screen, ACCENT, (om_x, om_py, bar_w, om_h), 1, border_radius=3)
-        om_lbl_y = max(chart_y + 10, om_py - 2)
+        pygame.draw.rect(screen, TEXT_BRIGHT, (om_x, om_py, bar_w, om_h), border_radius=min(3, om_h // 2))
+        om_lbl_y = max(chart_y + label_h, min(chart_y + chart_h - 2, om_py - 2))
 
         if s_times[i] in nws_by_time:
             n_pct = nws_by_time[s_times[i]]
             nws_py = _py(n_pct)
             nws_h = max(1, chart_y + chart_h - nws_py)
             nws_x = cx + 2
-            pygame.draw.rect(screen, (128, 102, 34), (nws_x, nws_py, bar_w, nws_h), border_radius=3)
-            pygame.draw.rect(screen, GOLD, (nws_x, nws_py, bar_w, nws_h), 1, border_radius=3)
-            nws_lbl_y = max(chart_y + 10, nws_py - 2)
+            pygame.draw.rect(screen, (128, 102, 34), (nws_x, nws_py, bar_w, nws_h), border_radius=min(3, nws_h // 2))
+            pygame.draw.rect(screen, GOLD, (nws_x, nws_py, bar_w, nws_h), 1, border_radius=min(3, nws_h // 2))
+            nws_lbl_y = max(chart_y + label_h, min(chart_y + chart_h - 2, nws_py - 2))
 
-            if abs(om_lbl_y - nws_lbl_y) < 12:
+            if round(pct) and round(n_pct) and abs(om_lbl_y - nws_lbl_y) < label_h + 2:
                 if om_py <= nws_py:
-                    draw_text(screen, f"{int(round(pct))}%", fonts["tiny"], ACCENT, om_x + bar_w // 2, om_py - 2, anchor="midbottom")
-                    draw_text(screen, f"{int(round(n_pct))}%", fonts["tiny"], GOLD, nws_x + bar_w // 2, nws_py + 6, anchor="midtop")
+                    nws_lbl_y = max(nws_lbl_y, chart_y + 2 * label_h + 2)
+                    om_lbl_y = min(om_lbl_y, nws_lbl_y - label_h - 2)
                 else:
-                    draw_text(screen, f"{int(round(pct))}%", fonts["tiny"], ACCENT, om_x + bar_w // 2, om_py + 6, anchor="midtop")
-                    draw_text(screen, f"{int(round(n_pct))}%", fonts["tiny"], GOLD, nws_x + bar_w // 2, nws_py - 2, anchor="midbottom")
-            else:
-                draw_text(screen, f"{int(round(pct))}%", fonts["tiny"], ACCENT, om_x + bar_w // 2, om_lbl_y, anchor="midbottom")
-                draw_text(screen, f"{int(round(n_pct))}%", fonts["tiny"], GOLD, nws_x + bar_w // 2, nws_lbl_y, anchor="midbottom")
-        else:
-            draw_text(screen, f"{int(round(pct))}%", fonts["tiny"], ACCENT, om_x + bar_w // 2, om_lbl_y, anchor="midbottom")
+                    om_lbl_y = max(om_lbl_y, chart_y + 2 * label_h + 2)
+                    nws_lbl_y = min(nws_lbl_y, om_lbl_y - label_h - 2)
+            if round(pct):
+                labels.append((f"{int(round(pct))}%", TEXT_BRIGHT, cx, om_lbl_y))
+            if round(n_pct):
+                labels.append((f"{int(round(n_pct))}%", GOLD, cx, nws_lbl_y))
+        elif round(pct):
+            labels.append((f"{int(round(pct))}%", TEXT_BRIGHT, cx, om_lbl_y))
+
+    for label, color, cx, label_y in labels:
+        rect = label_font.render(label, True, color).get_rect(midbottom=(cx, label_y))
+        pygame.draw.rect(screen, PANEL, rect, border_radius=2)
+    for label, color, cx, label_y in labels:
+        draw_text(screen, label, label_font, color, cx, label_y, anchor="midbottom")
 
     hour_y = chart_y + chart_h + 2
-    for i in range(1, n):
+    for i in range(n):
         hr = int(s_times[i][11:13])
         ampm = "a" if hr < 12 else "p"
         h12 = hr % 12 or 12
         label = f"{hr:02d}" if military_time else f"{h12}{ampm}"
         draw_text(screen, label, fonts["tiny"], TEXT_DIM,
-                  chart_x + int(i * slot_w), hour_y, anchor="midtop")
+                  chart_x + int((i + 0.5) * slot_w), hour_y, anchor="midtop")
 
     if show_alt:
-        legend_x = x + 300
-        legend_y = y + 20
-        legend_gap = 24
-        pygame.draw.line(screen, ACCENT, (legend_x, legend_y + 8), (legend_x + 18, legend_y + 8), 3)
+        legend_y = y + 4
+        legend_x = x + w - 300
+        pygame.draw.line(screen, TEXT_BRIGHT, (legend_x, legend_y + 8), (legend_x + 18, legend_y + 8), 3)
         draw_text(screen, "Open-Meteo", fonts["tiny"], TEXT_DIM, legend_x + 22, legend_y, anchor="topleft")
-        pygame.draw.line(screen, GOLD, (legend_x, legend_y + 8 + legend_gap), (legend_x + 18, legend_y + 8 + legend_gap), 3)
-        draw_text(screen, "NWS", fonts["tiny"], TEXT_DIM, legend_x + 22, legend_y + legend_gap, anchor="topleft")
+        legend_x = x + w - 140
+        pygame.draw.line(screen, GOLD, (legend_x, legend_y + 8), (legend_x + 18, legend_y + 8), 3)
+        draw_text(screen, "NWS", fonts["tiny"], TEXT_DIM, legend_x + 22, legend_y, anchor="topleft")
 
 
 def draw_potomac_widget(screen, state, fonts, x, y, w=440, h=200):
@@ -2919,6 +3094,9 @@ def draw_screen(screen, state, fonts, tick, train_ui):
         _draw_train_filter_controls(screen, fonts, train_ui, mx, my)
         _draw_map_zoom_controls(screen, state, fonts, train_ui, mx, my, mw)
         draw_train_panel(screen, state, fonts, train_ui)
+        draw_halethorpe_train_opportunities(
+            screen, state, fonts, military_time=train_ui["military_time"]
+        )
 
         wind_center_y = my + mh + 33
         draw_wind_widget(screen, state, fonts, mx + mw // 2, wind_center_y)
@@ -2989,6 +3167,7 @@ def main():
         "medium": pygame.font.Font(regular_font_path, 40),
         "small":  pygame.font.Font(regular_font_path, 30),
         "tiny":   pygame.font.Font(regular_font_path, 20),
+        "chart_label": pygame.font.Font(regular_font_path, 18),
         "compact": pygame.font.Font(regular_font_path, 16),
         "compact_bold": pygame.font.Font(bold_font_path, 16),
     }
