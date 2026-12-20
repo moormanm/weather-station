@@ -415,15 +415,58 @@ class DayNightRenderingTests(unittest.TestCase):
                 surface = ws.pygame.Surface((520, 214))
                 with patch.object(ws, "_sun_subpoint_utc", return_value=(sun_lat, 30)):
                     ws.draw_global_day_night_widget(surface, ws.AppState(), fonts, 0, 0, 520, 214)
-                for lat in (-66.6, 66.6):
+                tangents = ((math.copysign(90.833 - abs(sun_lat), -sun_lat), 30),
+                            (math.copysign(89.167 - abs(sun_lat), sun_lat), -150))
+                for lat, lon in tangents:
                     with self.subTest(sun_lat=sun_lat, latitude=lat):
-                        lon = 30 if lat * sun_lat < 0 else -150
                         tangent_y = 28 + round((row(lat) - top) / (bottom - top) * 180)
                         tangent_x = 6 + round((0.5 + lon / 360) * 508)
                         colors = {surface.get_at((x, y))[:3]
                                   for x in range(tangent_x - 2, tangent_x + 3)
                                   for y in range(tangent_y - 2, tangent_y + 3)}
                         self.assertIn((255, 205, 90), colors)
+
+    def test_sunrise_threshold_matches_on_local_and_global_maps(self):
+        local = ws.pygame.Surface((256, 256))
+        local.fill((220, 225, 230))
+        global_map = ws.pygame.Surface((3600, 214))
+        font = ws.pygame.font.Font(None, 20)
+        world_w = 128 * 256
+        with (
+            patch.object(ws.draw_day_night_overlay, "_cache", None, create=True),
+            patch.object(ws, "_sun_subpoint_utc", return_value=(0, 0)),
+            patch.object(ws, "LONGITUDE", 0),
+            patch.object(ws, "LATITUDE", 0),
+            patch.object(ws._Draw, "line", wraps=ws._Draw.line) as line,
+        ):
+            ws.draw_day_night_overlay(local, 89.5 / 360 * world_w, world_w / 2, 128, size=256)
+            ws.draw_global_day_night_widget(global_map, ws.AppState(), {"tiny": font}, 0, 0, 3600, 214)
+        self.assertGreater(local.get_at((128, 128)).r, 200)
+        self.assertLess(local.get_at((68, 128)).r, 180)
+        map_w = 3600 - 12
+        for lon, is_day in ((-90.4, True), (-91.5, False)):
+            column = int((lon + 180) / 360 * map_w) // 3 * 3 + 1
+            red = global_map.get_at((6 + column, 100)).r
+            if is_day:
+                self.assertGreater(red, 200)
+            else:
+                self.assertLess(red, 180)
+        top = round((1 - math.asinh(math.tan(math.radians(75))) / math.pi) * 256)
+        bottom = round((1 - math.asinh(math.tan(math.radians(-71))) / math.pi) * 256)
+        equator_y = 28 + (256 - top) * 180 / (bottom - top)
+        gold_segments = [c.args for c in line.call_args_list if c.args[1] == (255, 205, 90)]
+        for lon in (-90.833, 90.833):
+            x = 6 + (lon + 180) / 360 * map_w
+            self.assertTrue(any(abs(segment[2][0] - x) < 1 and abs(segment[2][1] - equator_y) < 3
+                                for segment in gold_segments))
+
+    def test_sunrise_threshold_matches_frederick_example(self):
+        lat, lon = math.radians(39.4143), -77.4105
+        for minute, is_day in ((25, False), (26, True)):
+            sun_lat, sun_lon = ws._sun_subpoint_utc(ws.datetime(2026, 12, 20, 12, minute))
+            hour_cos = math.cos(math.radians(lon - sun_lon))
+            threshold = ws._sunrise_hour_angle_cos(lat, math.radians(sun_lat))
+            self.assertEqual(hour_cos >= threshold, is_day)
 
     def test_local_shading_uses_mercator_latitude(self):
         n = 2 ** 7
@@ -439,6 +482,54 @@ class DayNightRenderingTests(unittest.TestCase):
                 colors.append(surface.get_at((384, 384)).r)
         self.assertLess(colors[0], 180)
         self.assertGreater(colors[1], 200)
+
+    def test_local_overlay_recalculates_every_5_seconds(self):
+        surface = ws.pygame.Surface((32, 32))
+        with (
+            patch.object(ws.draw_day_night_overlay, "_cache", None, create=True),
+            patch.object(ws.time, "time", side_effect=[30, 34, 35]),
+            patch.object(ws, "_sun_subpoint_utc", return_value=(0, 0)) as sun,
+        ):
+            for expected_calls in (1, 1, 2):
+                ws.draw_day_night_overlay(surface, 128, 128, 2, size=32)
+                self.assertEqual(sun.call_count, expected_calls)
+
+    def test_local_overlay_slows_down_when_boundary_is_outside_map(self):
+        surface = ws.pygame.Surface((32, 32))
+        with (
+            patch.object(ws.draw_day_night_overlay, "_cache", None, create=True),
+            patch.object(ws.time, "time", side_effect=[30, 34, 59, 60, 64, 65, 89, 90]),
+            patch.object(ws, "_sun_subpoint_utc", side_effect=[(0, 0), (0, -90), (0, 0), (0, 0)]) as sun,
+        ):
+            for expected_calls, boundary in ((1, False), (1, False), (1, False), (2, True),
+                                             (2, True), (3, False), (3, False), (4, False)):
+                ws.draw_day_night_overlay(surface, 256, 256, 2, size=32)
+                self.assertEqual(sun.call_count, expected_calls)
+                self.assertEqual(ws.draw_day_night_overlay._cache[2], boundary)
+
+    def test_local_overlay_has_a_smooth_boundary(self):
+        surface = ws.pygame.Surface((256, 256))
+        surface.fill((220, 225, 230))
+        with (
+            patch.object(ws.draw_day_night_overlay, "_cache", None, create=True),
+            patch.object(ws, "_sun_subpoint_utc", return_value=(23.4, 0)),
+        ):
+            ws.draw_day_night_overlay(surface, 768, 512, 4, size=256)
+        colors = {surface.get_at((x, 128))[:3] for x in range(256)}
+        self.assertGreater(len(colors), 2)
+        self.assertGreater(surface.get_at((0, 128)).r, surface.get_at((255, 128)).r)
+
+    def test_local_shading_wraps_at_the_date_line(self):
+        surface = ws.pygame.Surface((256, 256))
+        surface.fill((220, 225, 230))
+        with (
+            patch.object(ws.draw_day_night_overlay, "_cache", None, create=True),
+            patch.object(ws, "_sun_subpoint_utc", return_value=(0, 179)),
+        ):
+            ws.draw_day_night_overlay(surface, 0, 128, 1, size=256)
+        self.assertGreater(surface.get_at((128, 128)).r, 200)
+        self.assertLess(surface.get_at((0, 128)).r, 180)
+        self.assertLess(surface.get_at((255, 128)).r, 180)
 
     def test_global_widget_fits_below_full_height_forecast(self):
         screen = ws.pygame.Surface((1920, 1080))
@@ -693,6 +784,63 @@ class DisplayScalingTests(unittest.TestCase):
 
 
 class ScreenInvalidationTests(unittest.TestCase):
+    def test_local_boundary_changes_screen_and_overlay_timing(self):
+        now = [120]
+        times = iter((125, 150, 151, 155, 160, 161, 165, 180, 185))
+        surface = ws.pygame.Surface((32, 32))
+        sun_calls = []
+
+        def sun(_):
+            sun_calls.append(now[0])
+            return (0, -90 if 150 <= now[0] < 160 else 0)
+
+        def draw(_screen, state, _fonts, _tick):
+            state.motd_last_cycle = now[0]
+            ws.draw_day_night_overlay(surface, 256, 256, 2, size=32)
+
+        with (
+            patch.dict(os.environ, {"SDL_VIDEODRIVER": "dummy"}),
+            patch.dict(ws.FEATURES, {key: key == "LOCAL_DAY_NIGHT" for key in ws.FEATURES}),
+            patch.object(ws.draw_day_night_overlay, "_cache", None, create=True),
+            patch.object(ws, "_sun_subpoint_utc", side_effect=sun),
+            patch.object(ws, "_fullscreen_size", return_value=(1920, 1080)),
+            patch.object(ws.threading, "Thread"),
+            patch.object(ws.time, "time", side_effect=lambda: now[0]),
+            patch.object(ws.pygame.event, "get", side_effect=[[]] * 9 + [[ws.pygame.event.Event(ws.pygame.QUIT)]]),
+            patch.object(ws.pygame.time, "Clock") as clock,
+            patch.object(ws, "draw_screen", side_effect=draw),
+            self.assertRaises(SystemExit),
+        ):
+            clock.return_value.tick.side_effect = lambda _: now.__setitem__(0, next(times))
+            ws.main()
+        self.assertEqual(sun_calls, [120, 150, 155, 160, 180])
+
+    def test_day_night_features_set_redraw_interval(self):
+        for feature, boundary in ((None, False), ("LOCAL_DAY_NIGHT", False),
+                                  ("LOCAL_DAY_NIGHT", True), ("GLOBAL_DAY_NIGHT", False)):
+            now = [120]
+            with (
+                self.subTest(feature=feature, boundary=boundary),
+                patch.dict(os.environ, {"SDL_VIDEODRIVER": "dummy"}),
+                patch.dict(ws.FEATURES, {key: key == feature for key in ws.FEATURES}),
+                patch.object(ws.draw_day_night_overlay, "_cache", (None, None, boundary, 0), create=True),
+                patch.object(ws, "_fullscreen_size", return_value=(1920, 1080)),
+                patch.object(ws.threading, "Thread"),
+                patch.object(ws.time, "time", side_effect=lambda: now[0]),
+                patch.object(ws.pygame.event, "get", side_effect=[
+                    [], [], [], [ws.pygame.event.Event(ws.pygame.QUIT)]
+                ]),
+                patch.object(ws.pygame.time, "Clock") as clock,
+                patch.object(ws, "draw_screen"),
+                patch.object(ws, "_screen_redraw_due", wraps=ws._screen_redraw_due) as redraw,
+                self.assertRaises(SystemExit),
+            ):
+                clock.return_value.tick.side_effect = lambda _: now.__setitem__(0, now[0] + (5 if now[0] == 120 else 25))
+                ws.main()
+            keys = [call.args[2] for call in redraw.call_args_list]
+            interval = 5 if boundary else 30 if feature else 60
+            self.assertEqual(keys, [(interval, t // interval) for t in (120, 125, 150)])
+
     def test_world_map_worker_starts_only_when_enabled(self):
         for enabled in (False, True):
             with (
@@ -714,7 +862,7 @@ class ScreenInvalidationTests(unittest.TestCase):
         state.weather_loaded_once = True
         state.motd_last_cycle = 100
         state.screen_dirty = False
-        minute = "2026-11-07 15:00"
+        minute = 120 // 30
 
         redraw, loading = ws._screen_redraw_due(state, 120, minute, minute, False)
         self.assertFalse(redraw)
@@ -726,8 +874,12 @@ class ScreenInvalidationTests(unittest.TestCase):
         redraw, _ = ws._screen_redraw_due(state, 120, minute, minute, False)
         self.assertFalse(redraw)
 
-        redraw, _ = ws._screen_redraw_due(state, 120, "2026-11-07 15:01", minute, False)
+        redraw, _ = ws._screen_redraw_due(state, 130, 130 // 30, minute, False)
+        self.assertFalse(redraw)
+        state.motd_last_cycle = 140
+        redraw, _ = ws._screen_redraw_due(state, 150, 150 // 30, minute, False)
         self.assertTrue(redraw)
+        state.motd_last_cycle = 100
         redraw, _ = ws._screen_redraw_due(state, 131, minute, minute, False)
         self.assertTrue(redraw)
 

@@ -1552,6 +1552,14 @@ def _maybe_self_update_and_restart(repo_dir):
         return False
 
 
+_SUNRISE_ELEVATION = -0.833
+_SUNRISE_SIN_ELEVATION = math.sin(math.radians(_SUNRISE_ELEVATION))
+
+
+def _sunrise_hour_angle_cos(lat, decl):
+    return (_SUNRISE_SIN_ELEVATION - math.sin(lat) * math.sin(decl)) / (math.cos(lat) * math.cos(decl))
+
+
 def _sun_subpoint_utc(dt_utc):
     """Approximate the subsolar latitude and longitude for a UTC datetime."""
     n = dt_utc.timetuple().tm_yday
@@ -1616,7 +1624,7 @@ def draw_day_night_overlay(tile_surf, map_world_x, map_world_y, n, size=768):
         merc_y = max(0.0, min(world_w, world_y))
         ynorm = 1.0 - 2.0 * merc_y / world_w
         lat = math.atan(math.sinh(math.pi * ynorm))
-        threshold = -math.tan(lat) * math.tan(decl)
+        threshold = _sunrise_hour_angle_cos(lat, decl)
         if threshold >= 1:
             has_night = True
             continue
@@ -2050,16 +2058,15 @@ def draw_global_day_night_widget(screen, state, fonts, x, y, w=440, h=260):
             src_x = center_world_x + (xx + 1.5 - map_w / 2.0) / scale_x
             lon = ((src_x % world_w) / world_w) * 360.0 - 180.0
             dlon = math.radians(lon - sun_lon)
-            if math.sin(lat) * math.sin(decl) + math.cos(lat) * math.cos(decl) * math.cos(dlon) < 0:
+            if math.sin(lat) * math.sin(decl) + math.cos(lat) * math.cos(decl) * math.cos(dlon) < _SUNRISE_SIN_ELEVATION:
                 pygame.draw.rect(overlay, (8, 14, 30, 80), (xx, yy, 3, 3))
     ws.blit(overlay, (map_x, map_y))
 
     branch_a, branch_b = [], []
-    tan_decl = math.tan(decl)
     rows = list(range(0, map_h + 1, 2))
-    if abs(tan_decl) > 1e-12:
-        tangent_lat = 90 - abs(sun_lat)
-        for lat in (-tangent_lat, tangent_lat):
+    for lat in (sun_lat + 90 - _SUNRISE_ELEVATION, sun_lat - 90 + _SUNRISE_ELEVATION,
+                -sun_lat + 90 + _SUNRISE_ELEVATION, -sun_lat - 90 - _SUNRISE_ELEVATION):
+        if abs(lat) < 85:
             latr = math.radians(lat)
             source_y = (1 - math.asinh(math.tan(latr)) / math.pi) * 256
             row = (source_y - source_y0) * scale_y
@@ -2070,7 +2077,7 @@ def draw_global_day_night_widget(screen, state, fonts, x, y, w=440, h=260):
         ynorm = 1.0 - 2.0 * src_y / 512.0
         lat = math.degrees(math.atan(math.sinh(math.pi * ynorm)))
         latr = math.radians(max(-85.0, min(85.0, lat)))
-        val = -math.tan(latr) * tan_decl
+        val = _sunrise_hour_angle_cos(latr, decl)
         if abs(val) <= 1.0 + 1e-12:
             h0 = math.degrees(math.acos(max(-1.0, min(1.0, val))))
             xs = []
