@@ -21,7 +21,7 @@ import io
 import copy
 import sqlite3
 from contextlib import closing
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 
 from configparser import ConfigParser
@@ -660,14 +660,20 @@ def _fetch_nws_hilo(forecast_url, stations_url):
             current_pressure_inhg, pressure_trend_3h)
 
 
+def _pressure_hpa_to_inhg(pressure):
+    if (isinstance(pressure, bool) or not isinstance(pressure, (int, float))
+            or not math.isfinite(pressure) or pressure <= 0):
+        return None
+    return pressure / 33.86389
+
+
 def _open_meteo_pressure(data):
     """Return sea-level pressure and its 3-hour change in inHg."""
     current = data.get("current") or {}
     pressure = current.get("pressure_msl")
-    if (isinstance(pressure, bool) or not isinstance(pressure, (int, float))
-            or not math.isfinite(pressure) or pressure <= 0):
+    value = _pressure_hpa_to_inhg(pressure)
+    if value is None:
         return None, None
-    value = pressure / 33.86389
     try:
         target = datetime.fromisoformat(current["time"]) - timedelta(hours=3)
         hourly = data.get("hourly") or {}
@@ -1626,7 +1632,7 @@ def draw_day_night_overlay(tile_surf, map_world_x, map_world_y, n, size=768):
         surface.blit(cached[1], (0, 0))
         return
 
-    sun_lat, sun_lon = _sun_subpoint_utc(datetime.utcnow())
+    sun_lat, sun_lon = _sun_subpoint_utc(datetime.now(timezone.utc))
     decl = math.radians(sun_lat)
     shade_size = max(1, (size + 1) // 2)
     shade = pygame.Surface((shade_size, shade_size), pygame.SRCALPHA)
@@ -1854,34 +1860,6 @@ def draw_wind_widget(screen, state, fonts, cx, cy):
         screen.blit(ws, (cx - widget_w // 2, cy - wcy))
 
 
-def draw_pressure_widget(screen, state, fonts, cx, cy):
-    """Draw sea-level pressure and the 3-hour trend."""
-    pressure = state.obs_pressure_inhg
-    trend = state.pressure_trend_3h
-    pressure_text = "-- inHg" if pressure is None else f"{pressure:.2f} inHg"
-    if trend is None:
-        trend_text = "3 hr: --"
-    elif trend > 0.005:
-        trend_text = f"3 hr: ↑ {trend:+.2f}"
-    elif trend < -0.005:
-        trend_text = f"3 hr: ↓ {trend:+.2f}"
-    else:
-        trend_text = "3 hr: → 0.00"
-
-    title = f"Pressure ({state.pressure_source})" if state.pressure_source else "Atmospheric Pressure"
-    title_font = fonts.get("pressure_label", fonts["tiny"])
-    panel_w, panel_h = max(200, title_font.render(title, True, TEXT_DIM).get_width() + 10), 100
-    panel_x = cx - panel_w // 2
-    panel_y = cy - panel_h // 2
-    _Draw.rect(screen, PANEL, (panel_x, panel_y, panel_w, panel_h), border_radius=10)
-    draw_text(screen, title, title_font, TEXT_DIM,
-              cx, panel_y + 5, anchor="midtop")
-    draw_text(screen, pressure_text, fonts["small"], TEXT_BRIGHT,
-              cx, panel_y + 28, anchor="midtop")
-    draw_text(screen, trend_text, fonts["tiny"], RAIN_PROB_COLOR,
-              cx, panel_y + 70, anchor="midtop")
-
-
 def draw_tide_widget(screen, state, fonts, x, y, w=480, h=230):
     """Tide sine-curve widget showing today's hi/lo predictions.
     x,y = top-left corner.  w×h = bounding box."""
@@ -2062,7 +2040,7 @@ def draw_global_day_night_widget(screen, state, fonts, x, y, w=440, h=260):
     crop_left = int(round(center_world_x * scale_x - map_w / 2)) % map_w
     ws.blit(repeated.subsurface((crop_left, 0, map_w, map_h)), (map_x, map_y))
 
-    sun_lat, sun_lon = _sun_subpoint_utc(datetime.utcnow())
+    sun_lat, sun_lon = _sun_subpoint_utc(datetime.now(timezone.utc))
     decl = math.radians(sun_lat)
     overlay = pygame.Surface((map_w, map_h), pygame.SRCALPHA)
     overlay.fill((255, 248, 225, 42))
@@ -2295,8 +2273,10 @@ def draw_hourly_widget(screen, state, fonts, x, y, w=440, h=200):
     chart_y = panel_y + PAD_TOP
     chart_w = w - PAD_L - PAD_R
     chart_h = panel_h - PAD_TOP - PAD_BOT
+    label_font = fonts.get("chart_label", fonts["tiny"])
+    label_h = label_font.render("-100°", True, TEXT_BRIGHT).get_height()
 
-    if chart_h < 40:
+    if chart_h < max(40, 2 * label_h + 2 if show_alt and nws_times else label_h):
         draw_text(screen, "Panel too small", fonts["tiny"], TEXT_DIM,
                   x + w // 2, panel_y + panel_h // 2, anchor="center")
         return
@@ -2331,8 +2311,6 @@ def draw_hourly_widget(screen, state, fonts, x, y, w=440, h=200):
         if len(nws_pts) >= 2:
             _Draw.lines(screen, GOLD, False, nws_pts, 2)
 
-    label_font = fonts.get("chart_label", fonts["tiny"])
-    label_h = label_font.render("-100°", True, TEXT_BRIGHT).get_height()
     labels = []
 
     for i, (px, om_py) in enumerate(om_pts):
@@ -2612,8 +2590,9 @@ def _daily_temperatures(daily, index, nws_hilo):
 
 
 def draw_air_quality(screen, font, aqi):
+    label_y = 338
     label = f"Air Quality: {aqi if aqi is not None else '--'}"
-    draw_text(screen, label, font, TEXT_BRIGHT, 60, 332)
+    draw_text(screen, label, font, TEXT_BRIGHT, 60, label_y)
     if aqi is None:
         return
     for limit, color, category in (
@@ -2627,16 +2606,19 @@ def draw_air_quality(screen, font, aqi):
         if aqi <= limit:
             break
     box_x = 60 + font.render(label, True, TEXT_BRIGHT).get_width() + 8
-    _Draw.rect(screen, color, (box_x, 336, 14, 14))
-    draw_text(screen, f"({category})", font, TEXT_BRIGHT, box_x + 22, 332)
+    _Draw.rect(screen, color, (box_x, label_y + 4, 14, 14))
+    draw_text(screen, f"({category})", font, TEXT_BRIGHT, box_x + 22, label_y)
 
 
-def _draw_temperature_readout(screen, font, source, temperature, humidity, color, y):
+def _draw_temperature_readout(screen, font, source, temperature, humidity, color, y, pressure=None):
     temp = f"{round(temperature)}°" if isinstance(temperature, (int, float)) and math.isfinite(temperature) else "--°"
     rh = f"{round(humidity)}%" if isinstance(humidity, (int, float)) and math.isfinite(humidity) else "--%"
     draw_text(screen, source, font, color, 60, y)
     draw_text(screen, temp, font, color, 235, y, anchor="topright")
     draw_text(screen, f"|  Humidity {rh}", font, color, 246, y)
+    if (not isinstance(pressure, bool) and isinstance(pressure, (int, float))
+            and math.isfinite(pressure) and pressure > 0):
+        draw_text(screen, f"|  {pressure:.2f} inHg", font, color, 404, y)
 
 
 def draw_screen(screen, state, fonts, tick):
@@ -2684,9 +2666,11 @@ def draw_screen(screen, state, fonts, tick):
                 _draw_temperature_readout(screen, fonts["tiny"], "Live",
                                           sensor[1] if sensor_live else None, sensor[2] if sensor_live else None, ACCENT, 254)
             _draw_temperature_readout(screen, fonts["tiny"], "NWS",
-                                      state.obs_temp_f, state.obs_rh, TEXT_BRIGHT, 280)
+                                      state.obs_temp_f, state.obs_rh, TEXT_BRIGHT, 280,
+                                      state.obs_pressure_inhg if FEATURES["PRESSURE"] and state.pressure_source == "NWS" else None)
             _draw_temperature_readout(screen, fonts["tiny"], "Open-Meteo",
-                                      (cur or {}).get("temperature_2m"), (cur or {}).get("relative_humidity_2m"), GOLD, 306)
+                                      (cur or {}).get("temperature_2m"), (cur or {}).get("relative_humidity_2m"), GOLD, 306,
+                                      _pressure_hpa_to_inhg((cur or {}).get("pressure_msl")) if FEATURES["PRESSURE"] else None)
         else:
             bootstrap_loading = (not weather_loaded_once) and (time.time() - started_at < 90)
             if bootstrap_loading:
@@ -2710,8 +2694,6 @@ def draw_screen(screen, state, fonts, tick):
             map_left = screen.point((map_draw_x, 0))[0]
             map_center_x = (map_left + round(768 * screen.scale) // 2) / screen.scale
         draw_wind_widget(screen, state, fonts, map_center_x, my + mh + 50)
-        if FEATURES["PRESSURE"]:
-            draw_pressure_widget(screen, state, fonts, map_center_x + 180, my + mh + 50)
 
         # 10-Day Forecast
         forecast_x, forecast_y = W - 560, 140
@@ -2889,7 +2871,6 @@ def main():
         "small":  _RenderFont(regular_font_path, 30, screen.scale),
         "tiny":   _RenderFont(regular_font_path, 20, screen.scale),
         "chart_label": _RenderFont(regular_font_path, 18, screen.scale),
-        "pressure_label": _RenderFont(regular_font_path, 18, screen.scale),
         "sensor": _RenderFont(regular_font_path, 12, screen.scale),
         "table":  _RenderFont(regular_font_path, 22, screen.scale),
         "table_compact": _RenderFont(regular_font_path, 17, screen.scale),

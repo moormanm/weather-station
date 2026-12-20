@@ -185,27 +185,67 @@ class PressureTests(unittest.TestCase):
         self.assertEqual((state.obs_pressure_inhg, state.pressure_trend_3h, state.pressure_source),
                          (30.1, None, "NWS"))
 
-    def test_pressure_panel_is_compact_and_labels_the_source(self):
+    def test_inline_pressure_fits_after_humidity(self):
         ws.pygame.font.init()
         font_path = os.path.join(os.path.dirname(ws.__file__), "assets", "LiberationSans-Regular.ttf")
-        for scale in (1, 2):
-            screen = ws._RenderSurface(ws.pygame.Surface((400 * scale, 200 * scale)), (400, 200))
-            fonts = {key: ws._RenderFont(font_path, size, scale)
-                     for key, size in (("pressure_label", 18), ("tiny", 20), ("small", 30))}
-            for source, title in (("NWS", "Pressure (NWS)"), ("Open-Meteo", "Pressure (Open-Meteo)"),
-                                  (None, "Atmospheric Pressure")):
-                with self.subTest(scale=scale, source=source):
-                    state = ws.AppState()
-                    state.pressure_source = source
-                    state.obs_pressure_inhg = 30.08
-                    state.pressure_trend_3h = -0.01
-                    with patch.object(ws, "draw_text", wraps=ws.draw_text) as text, \
-                            patch.object(ws._Draw, "rect", wraps=ws._Draw.rect) as rect:
-                        ws.draw_pressure_widget(screen, state, fonts, 200, 100)
-                    rect.assert_called_once_with(screen, ws.PANEL, (100, 50, 200, 100), border_radius=10)
-                    text.assert_any_call(screen, title, fonts["pressure_label"], ws.TEXT_DIM, 200, 55, anchor="midtop")
-                    text.assert_any_call(screen, "30.08 inHg", fonts["small"], ws.TEXT_BRIGHT, 200, 78, anchor="midtop")
-                    self.assertLessEqual(fonts["pressure_label"].render(title, True, ws.TEXT_DIM).get_width(), 190)
+        for scale in (0.5, 1, 1.5, 2):
+            with self.subTest(scale=scale):
+                screen = ws._RenderSurface(
+                    ws.pygame.Surface((round(600 * scale), round(100 * scale))), (600, 100)
+                )
+                font = ws._RenderFont(font_path, 20, scale)
+                with patch.object(ws, "draw_text", wraps=ws.draw_text) as text:
+                    ws._draw_temperature_readout(screen, font, "NWS", 67, 100, ws.TEXT_BRIGHT, 20, 30.08)
+                humidity, pressure = text.call_args_list[-2:]
+                self.assertEqual(pressure.args[1], "|  30.08 inHg")
+                humidity_image = font.render(humidity.args[1], True, ws.TEXT_BRIGHT)
+                pressure_image = font.render(pressure.args[1], True, ws.TEXT_BRIGHT)
+                self.assertLessEqual(screen.point((humidity.args[4], 0))[0] + humidity_image.surface.get_width(),
+                                     screen.point((pressure.args[4], 0))[0])
+                self.assertLessEqual(screen.point((pressure.args[4], 0))[0] + pressure_image.surface.get_width(),
+                                     screen.point((550, 0))[0])
+
+    def test_inline_pressure_omits_invalid_readings(self):
+        for pressure in (None, float("nan"), float("inf"), -1, 0, True):
+            with self.subTest(pressure=pressure), patch.object(ws, "draw_text") as text:
+                ws._draw_temperature_readout(MagicMock(), MagicMock(), "NWS", 67, 60, ws.TEXT_BRIGHT, 20, pressure)
+            self.assertEqual(len(text.call_args_list), 3)
+
+    def test_pressure_readouts_use_each_sources_own_value(self):
+        state = ws.AppState()
+        state.sensor_reading = (1000, 68, 54)
+        state.weather = {"current": {
+            "temperature_2m": 65, "relative_humidity_2m": 72, "weather_code": 0, "pressure_msl": 1018.5,
+        }}
+        screen = MagicMock()
+        screen.get_size.return_value = (1920, 1080)
+        fonts = {key: MagicMock() for key in ("medium", "large", "small", "huge", "tiny")}
+        fonts["huge"].render.return_value.get_width.return_value = 200
+        cases = (
+            (True, "NWS", 30.1, 1018.5, [("|  30.10 inHg", ws.TEXT_BRIGHT, 280), ("|  30.08 inHg", ws.GOLD, 306)]),
+            (True, "Open-Meteo", 30.08, 1018.5, [("|  30.08 inHg", ws.GOLD, 306)]),
+            (True, "NWS", 30.1, None, [("|  30.10 inHg", ws.TEXT_BRIGHT, 280)]),
+            (True, None, None, None, []),
+            (False, "NWS", 30.1, 1018.5, []),
+        )
+        for enabled, source, nws, meteo, expected in cases:
+            with self.subTest(enabled=enabled, source=source, meteo=meteo):
+                state.pressure_source = source
+                state.obs_pressure_inhg = nws
+                state.weather["current"]["pressure_msl"] = meteo
+                with (
+                    patch.dict(ws.FEATURES, {"LOCAL_SENSOR": True, "PRESSURE": enabled}),
+                    patch.object(ws.time, "time", return_value=1000),
+                    patch.object(ws, "draw_text") as text,
+                    patch.object(ws, "draw_weather_icon"),
+                    patch.object(ws._Draw, "rect"),
+                    patch.object(ws, "draw_map", side_effect=RuntimeError("stop")),
+                    self.assertRaisesRegex(RuntimeError, "stop"),
+                ):
+                    ws.draw_screen(screen, state, fonts, 0)
+                pressure_calls = [c for c in text.call_args_list if c.args[1].endswith(" inHg")]
+                self.assertEqual([(c.args[1], c.args[3], c.args[5]) for c in pressure_calls], expected)
+                self.assertTrue(all(c.args[4] == 404 for c in pressure_calls))
 
 
 class DayNightRenderingTests(unittest.TestCase):
@@ -221,6 +261,20 @@ class DayNightRenderingTests(unittest.TestCase):
     def tearDownClass(cls):
         ws.pygame.display.quit()
         cls.video_env.stop()
+
+    def test_day_night_overlays_use_timezone_aware_utc(self):
+        with (
+            patch.object(ws.draw_day_night_overlay, "_cache", None, create=True),
+            patch.object(ws, "_sun_subpoint_utc", return_value=(0, 0)) as sun,
+        ):
+            ws.draw_day_night_overlay(ws.pygame.Surface((32, 32)), 128, 128, 2, size=32)
+            ws.draw_global_day_night_widget(
+                ws.pygame.Surface((520, 266)), ws.AppState(),
+                {"tiny": ws.pygame.font.Font(None, 20)}, 0, 0, 520, 266,
+            )
+        self.assertEqual(sun.call_count, 2)
+        for call in sun.call_args_list:
+            self.assertIs(call.args[0].tzinfo, ws.timezone.utc)
 
     def test_global_map_tints_only_the_widget(self):
         state = ws.AppState()
@@ -1454,12 +1508,12 @@ class CurrentTemperatureTests(unittest.TestCase):
             with self.subTest(aqi=value), patch.object(ws, "draw_text") as text, \
                     patch.object(ws._Draw, "rect") as rect:
                 ws.draw_air_quality(screen, font, value)
-                text.assert_any_call(screen, f"Air Quality: {value}", font, ws.TEXT_BRIGHT, 60, 332)
-                text.assert_any_call(screen, f"({category})", font, ws.TEXT_BRIGHT, 230, 332)
-                rect.assert_called_once_with(screen, color, (208, 336, 14, 14))
+                text.assert_any_call(screen, f"Air Quality: {value}", font, ws.TEXT_BRIGHT, 60, 338)
+                text.assert_any_call(screen, f"({category})", font, ws.TEXT_BRIGHT, 230, 338)
+                rect.assert_called_once_with(screen, color, (208, 342, 14, 14))
         with patch.object(ws, "draw_text") as text, patch.object(ws._Draw, "rect") as rect:
             ws.draw_air_quality(screen, font, None)
-            text.assert_any_call(screen, "Air Quality: --", font, ws.TEXT_BRIGHT, 60, 332)
+            text.assert_any_call(screen, "Air Quality: --", font, ws.TEXT_BRIGHT, 60, 338)
             rect.assert_not_called()
 
     def test_air_quality_failure_and_recovery_do_not_replace_weather(self):
@@ -1487,8 +1541,35 @@ class CurrentTemperatureTests(unittest.TestCase):
                         patch.object(ws, "draw_text") as text, patch.object(ws._Draw, "rect") as rect:
                     ws.draw_air_quality(MagicMock(), font, value)
                 expected_x = 60 + font.render(f"Air Quality: {value}", True, ws.TEXT_BRIGHT).get_width() + 8
-                self.assertEqual(rect.call_args.args[2], (expected_x, 336, 14, 14))
-                self.assertEqual(text.call_args.args[4:6], (expected_x + 22, 332))
+                self.assertEqual(rect.call_args.args[2], (expected_x, 342, 14, 14))
+                self.assertEqual(text.call_args.args[4:6], (expected_x + 22, 338))
+
+    def test_air_quality_has_space_above_and_below(self):
+        ws.pygame.font.init()
+        font_path = os.path.join(os.path.dirname(ws.__file__), "assets", "LiberationSans-Regular.ttf")
+        state = ws.AppState()
+        state.weather = {"daily": {"sunrise": ["2026-12-20T07:25"], "sunset": ["2026-12-20T16:48"]}}
+        for scale in (0.5, 1, 1.5, 2):
+            with self.subTest(scale=scale):
+                screen = ws._RenderSurface(
+                    ws.pygame.Surface((round(520 * scale), round(500 * scale))), (520, 500)
+                )
+                fonts = {"tiny": ws._RenderFont(font_path, 20, scale),
+                         "small": ws._RenderFont(font_path, 30, scale)}
+                with patch.object(ws, "draw_text", wraps=ws.draw_text) as text:
+                    ws._draw_temperature_readout(screen, fonts["tiny"], "Open-Meteo", 65, 72, ws.GOLD, 306)
+                    ws.draw_air_quality(screen, fonts["tiny"], 66)
+                    ws.draw_suntime(screen, state, fonts, 60, ws._COL_Y_TOP)
+                bounds = {}
+                for call in text.call_args_list:
+                    _, label, font, color, x, y = call.args
+                    if label in ("Open-Meteo", "Air Quality: 66", "Sun up"):
+                        image = font.render(label, True, color)
+                        top = screen.point((x, y))[1]
+                        bounds[label] = (top, top + image.surface.get_height())
+                gap = round(4 * scale)
+                self.assertGreaterEqual(bounds["Air Quality: 66"][0] - bounds["Open-Meteo"][1], gap)
+                self.assertGreaterEqual(bounds["Sun up"][0] - bounds["Air Quality: 66"][1], gap)
 
     def test_air_quality_shows_when_weather_is_unavailable(self):
         state = ws.AppState()
@@ -1766,6 +1847,22 @@ class ForecastTableTests(unittest.TestCase):
                             title_rects = other_rects[:1] + other_rects[-2:]
                             self.assertFalse(any(a.colliderect(b) for i, a in enumerate(title_rects)
                                                  for b in title_rects[i + 1:]))
+
+    def test_temperature_chart_rejects_space_too_small_for_two_labels(self):
+        ws.pygame.font.init()
+        font_path = os.path.join(os.path.dirname(ws.__file__), "assets", "LiberationSans-Regular.ttf")
+        font = ws.pygame.font.Font(font_path, 20)
+        label_font = ws.pygame.font.Font(font_path, 18)
+        times = [f"2026-12-04T{hour:02}:00" for hour in range(8, 10)]
+        with (
+            patch.dict(ws.FEATURES, {"ALT_PREDICTIONS": True}),
+            patch.object(ws, "_hourly_series", side_effect=[(times, [60, 60]), (times, [60, 60])]),
+            patch.object(ws, "draw_text") as text,
+            patch.object(ws._Draw, "rect"),
+        ):
+            ws.draw_hourly_widget(MagicMock(), ws.AppState(), {"tiny": font, "chart_label": label_font}, 80, 40, h=94)
+        self.assertIn("Panel too small", [call.args[1] for call in text.call_args_list])
+        self.assertFalse(any(call.args[1].endswith("°") for call in text.call_args_list))
 
     def test_rain_widget_draws_bars_again(self):
         ws.pygame.font.init()
