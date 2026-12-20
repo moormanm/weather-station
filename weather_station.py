@@ -2331,6 +2331,10 @@ def draw_hourly_widget(screen, state, fonts, x, y, w=440, h=200):
         if len(nws_pts) >= 2:
             _Draw.lines(screen, GOLD, False, nws_pts, 2)
 
+    label_font = fonts.get("chart_label", fonts["tiny"])
+    label_h = label_font.render("-100°", True, TEXT_BRIGHT).get_height()
+    labels = []
+
     for i, (px, om_py) in enumerate(om_pts):
         _Draw.circle(screen, TEXT_BRIGHT, (px, om_py), 4 if i == 0 else 3)
 
@@ -2340,45 +2344,48 @@ def draw_hourly_widget(screen, state, fonts, x, y, w=440, h=200):
             _Draw.circle(screen, GOLD, (px, nws_py), 4 if i == 0 else 3)
 
         om_lbl = f"{round(s_temps[i])}\u00b0"
+        om_lbl_y = max(chart_y + label_h, min(chart_y + chart_h - 2, om_py - 4))
         if show_alt and has_nws:
             nws_lbl = f"{round(nws_idx[s_times[i]])}\u00b0"
-            if abs(om_py - nws_py) < 14:
+            nws_lbl_y = max(chart_y + label_h, min(chart_y + chart_h - 2, nws_py - 4))
+            if abs(om_lbl_y - nws_lbl_y) < label_h + 2:
                 if om_py <= nws_py:
-                    draw_text(screen, om_lbl, fonts["tiny"], TEXT_BRIGHT, px, om_py - 4, anchor="midbottom")
-                    draw_text(screen, nws_lbl, fonts["tiny"], GOLD, px, nws_py + 6, anchor="midtop")
+                    nws_lbl_y = max(nws_lbl_y, chart_y + 2 * label_h + 2)
+                    om_lbl_y = min(om_lbl_y, nws_lbl_y - label_h - 2)
                 else:
-                    draw_text(screen, om_lbl, fonts["tiny"], TEXT_BRIGHT, px, om_py + 6, anchor="midtop")
-                    draw_text(screen, nws_lbl, fonts["tiny"], GOLD, px, nws_py - 4, anchor="midbottom")
-            else:
-                if om_py - chart_y < 14:
-                    draw_text(screen, om_lbl, fonts["tiny"], TEXT_BRIGHT, px, om_py + 6, anchor="midtop")
-                else:
-                    draw_text(screen, om_lbl, fonts["tiny"], TEXT_BRIGHT, px, om_py - 4, anchor="midbottom")
-                if nws_py - chart_y < 14:
-                    draw_text(screen, nws_lbl, fonts["tiny"], GOLD, px, nws_py + 6, anchor="midtop")
-                else:
-                    draw_text(screen, nws_lbl, fonts["tiny"], GOLD, px, nws_py - 4, anchor="midbottom")
-        else:
-            if om_py - chart_y < 14:
-                draw_text(screen, om_lbl, fonts["tiny"], TEXT_BRIGHT, px, om_py + 6, anchor="midtop")
-            else:
-                draw_text(screen, om_lbl, fonts["tiny"], TEXT_BRIGHT, px, om_py - 4, anchor="midbottom")
+                    om_lbl_y = max(om_lbl_y, chart_y + 2 * label_h + 2)
+                    nws_lbl_y = min(nws_lbl_y, om_lbl_y - label_h - 2)
+            labels.append((nws_lbl, GOLD, px, nws_lbl_y))
+        labels.append((om_lbl, TEXT_BRIGHT, px, om_lbl_y))
+
+    label_rects = []
+    for label, color, px, label_y in labels:
+        image = label_font.render(label, True, color)
+        rect = image.get_rect(midbottom=(px, label_y))
+        rect.clamp_ip(pygame.Rect(x + 4, chart_y, w - 8, chart_h))
+        label_rects.append((label, color, rect))
+        _Draw.rect(screen, PANEL, rect, border_radius=2)
+    for label, color, rect in label_rects:
+        draw_text(screen, label, label_font, color, rect.midbottom[0], rect.midbottom[1], anchor="midbottom")
 
     hour_y = chart_y + chart_h + 1
     for i, t_str in enumerate(s_times):
         hr = int(t_str[11:13])
         ampm = "a" if hr < 12 else "p"
         h12 = hr % 12 or 12
-        draw_text(screen, f"{h12}{ampm}", fonts["tiny"], TEXT_DIM, _cx(i), hour_y, anchor="midtop")
+        label = f"{h12}{ampm}"
+        half_w = (fonts["tiny"].render(label, True, TEXT_DIM).get_width() + 1) // 2
+        draw_text(screen, label, fonts["tiny"], TEXT_DIM,
+                  max(x + half_w, min(x + w - half_w, _cx(i))), hour_y, anchor="midtop")
 
     if show_alt:
-        legend_x = x + 300
-        legend_y = y + 20
-        legend_gap = 24
+        legend_x = x + w - 255
+        legend_y = y + 4
         _Draw.line(screen, TEXT_BRIGHT, (legend_x, legend_y + 8), (legend_x + 18, legend_y + 8), 3)
         draw_text(screen, "Open-Meteo", fonts["tiny"], TEXT_DIM, legend_x + 22, legend_y, anchor="topleft")
-        _Draw.line(screen, GOLD, (legend_x, legend_y + 8 + legend_gap), (legend_x + 18, legend_y + 8 + legend_gap), 3)
-        draw_text(screen, "NWS", fonts["tiny"], TEXT_DIM, legend_x + 22, legend_y + legend_gap, anchor="topleft")
+        legend_x = x + w - 72
+        _Draw.line(screen, GOLD, (legend_x, legend_y + 8), (legend_x + 18, legend_y + 8), 3)
+        draw_text(screen, "NWS", fonts["tiny"], TEXT_DIM, legend_x + 22, legend_y, anchor="topleft")
 
 
 def draw_hourly_precip_widget(screen, state, fonts, x, y, w=440, h=200):
@@ -2433,7 +2440,7 @@ def draw_hourly_precip_widget(screen, state, fonts, x, y, w=440, h=200):
 
     slot_w = chart_w / max(1, n)
     bar_w = max(8, min(18, int(slot_w * 0.36)))
-    label_font = fonts.get("rain_label", fonts["tiny"])
+    label_font = fonts.get("chart_label", fonts["tiny"])
     label_h = label_font.render("100%", True, TEXT_BRIGHT).get_height()
     labels = []
 
@@ -2605,8 +2612,8 @@ def _daily_temperatures(daily, index, nws_hilo):
 
 
 def draw_air_quality(screen, font, aqi):
-    draw_text(screen, "Air Quality", font, TEXT_DIM, 60, 332)
-    draw_text(screen, aqi if aqi is not None else "--", font, TEXT_DIM, 235, 332, anchor="topright")
+    label = f"Air Quality: {aqi if aqi is not None else '--'}"
+    draw_text(screen, label, font, TEXT_BRIGHT, 60, 332)
     if aqi is None:
         return
     for limit, color, category in (
@@ -2619,8 +2626,9 @@ def draw_air_quality(screen, font, aqi):
     ):
         if aqi <= limit:
             break
-    _Draw.rect(screen, color, (246, 336, 14, 14))
-    draw_text(screen, f"({category})", font, TEXT_DIM, 268, 332)
+    box_x = 60 + font.render(label, True, TEXT_BRIGHT).get_width() + 8
+    _Draw.rect(screen, color, (box_x, 336, 14, 14))
+    draw_text(screen, f"({category})", font, TEXT_BRIGHT, box_x + 22, 332)
 
 
 def _draw_temperature_readout(screen, font, source, temperature, humidity, color, y):
@@ -2880,7 +2888,7 @@ def main():
         "medium": _RenderFont(regular_font_path, 40, screen.scale),
         "small":  _RenderFont(regular_font_path, 30, screen.scale),
         "tiny":   _RenderFont(regular_font_path, 20, screen.scale),
-        "rain_label": _RenderFont(regular_font_path, 18, screen.scale),
+        "chart_label": _RenderFont(regular_font_path, 18, screen.scale),
         "pressure_label": _RenderFont(regular_font_path, 18, screen.scale),
         "sensor": _RenderFont(regular_font_path, 12, screen.scale),
         "table":  _RenderFont(regular_font_path, 22, screen.scale),

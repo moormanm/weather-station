@@ -1436,6 +1436,7 @@ class CurrentTemperatureTests(unittest.TestCase):
     def test_air_quality_categories_and_missing_reading(self):
         screen = MagicMock()
         font = MagicMock()
+        font.render.return_value.get_width.return_value = 140
         cases = (
             (0, (0, 228, 0), "Good"),
             (50, (0, 228, 0), "Good"),
@@ -1453,13 +1454,12 @@ class CurrentTemperatureTests(unittest.TestCase):
             with self.subTest(aqi=value), patch.object(ws, "draw_text") as text, \
                     patch.object(ws._Draw, "rect") as rect:
                 ws.draw_air_quality(screen, font, value)
-                text.assert_any_call(screen, "Air Quality", font, ws.TEXT_DIM, 60, 332)
-                text.assert_any_call(screen, value, font, ws.TEXT_DIM, 235, 332, anchor="topright")
-                text.assert_any_call(screen, f"({category})", font, ws.TEXT_DIM, 268, 332)
-                rect.assert_called_once_with(screen, color, (246, 336, 14, 14))
+                text.assert_any_call(screen, f"Air Quality: {value}", font, ws.TEXT_BRIGHT, 60, 332)
+                text.assert_any_call(screen, f"({category})", font, ws.TEXT_BRIGHT, 230, 332)
+                rect.assert_called_once_with(screen, color, (208, 336, 14, 14))
         with patch.object(ws, "draw_text") as text, patch.object(ws._Draw, "rect") as rect:
             ws.draw_air_quality(screen, font, None)
-            text.assert_any_call(screen, "--", font, ws.TEXT_DIM, 235, 332, anchor="topright")
+            text.assert_any_call(screen, "Air Quality: --", font, ws.TEXT_BRIGHT, 60, 332)
             rect.assert_not_called()
 
     def test_air_quality_failure_and_recovery_do_not_replace_weather(self):
@@ -1477,6 +1477,19 @@ class CurrentTemperatureTests(unittest.TestCase):
             self.assertEqual(state.air_quality, 45)
         self.assertEqual(state.weather["current"]["temperature_2m"], 65)
 
+    def test_air_quality_indicator_follows_the_value(self):
+        ws.pygame.font.init()
+        font_path = os.path.join(os.path.dirname(ws.__file__), "assets", "LiberationSans-Regular.ttf")
+        for scale in (1, 2):
+            font = ws._RenderFont(font_path, 20, scale)
+            for value in (9, 100, 301):
+                with self.subTest(scale=scale, value=value), \
+                        patch.object(ws, "draw_text") as text, patch.object(ws._Draw, "rect") as rect:
+                    ws.draw_air_quality(MagicMock(), font, value)
+                expected_x = 60 + font.render(f"Air Quality: {value}", True, ws.TEXT_BRIGHT).get_width() + 8
+                self.assertEqual(rect.call_args.args[2], (expected_x, 336, 14, 14))
+                self.assertEqual(text.call_args.args[4:6], (expected_x + 22, 332))
+
     def test_air_quality_shows_when_weather_is_unavailable(self):
         state = ws.AppState()
         state.air_quality = 66
@@ -1493,8 +1506,7 @@ class CurrentTemperatureTests(unittest.TestCase):
         ):
             ws.draw_screen(screen, state, fonts, 0)
         labels = [call.args[1] for call in text.call_args_list]
-        self.assertIn("Air Quality", labels)
-        self.assertIn(66, labels)
+        self.assertIn("Air Quality: 66", labels)
         self.assertIn("(Moderate)", labels)
 
     def test_top_left_shows_both_sources_and_missing_humidity(self):
@@ -1534,11 +1546,10 @@ class CurrentTemperatureTests(unittest.TestCase):
                 text.assert_any_call(screen, source, fonts["tiny"], color, 60, y)
                 text.assert_any_call(screen, temp, fonts["tiny"], color, 235, y, anchor="topright")
                 text.assert_any_call(screen, f"|  Humidity {humidity}", fonts["tiny"], color, 246, y)
-            self.assertIn("Air Quality", labels)
-            text.assert_any_call(screen, 66, fonts["tiny"], ws.TEXT_DIM, 235, 332, anchor="topright")
+            self.assertIn("Air Quality: 66", labels)
             self.assertIn("(Moderate)", labels)
             meteo = next(c for c in text.call_args_list if c.args[1] == "Open-Meteo")
-            aqi = next(c for c in text.call_args_list if c.args[1] == "Air Quality")
+            aqi = next(c for c in text.call_args_list if c.args[1] == "Air Quality: 66")
             self.assertGreater(aqi.args[5], meteo.args[5])
             state.weather["current"]["relative_humidity_2m"] = None
             state.obs_temp_f = None
@@ -1678,6 +1689,8 @@ class ForecastTableTests(unittest.TestCase):
                 self.assertEqual(labels.count("--"), 20)
 
     def test_temperature_widget_uses_white_for_open_meteo(self):
+        ws.pygame.font.init()
+        font = ws.pygame.font.Font(None, 20)
         times = [f"2026-12-04T{hour:02}:00" for hour in range(8, 11)]
         for show_alt in (False, True):
             with (
@@ -1693,7 +1706,7 @@ class ForecastTableTests(unittest.TestCase):
                 patch.object(ws._Draw, "circle") as circle,
             ):
                 ws.draw_hourly_widget(
-                    MagicMock(), ws.AppState(), {"tiny": MagicMock(), "small": MagicMock()}, 80, 310
+                    MagicMock(), ws.AppState(), {"tiny": font, "small": font}, 80, 310
                 )
             self.assertEqual([c.args[1] for c in lines.call_args_list],
                              [ws.TEXT_BRIGHT, ws.GOLD] if show_alt else [ws.TEXT_BRIGHT])
@@ -1707,6 +1720,52 @@ class ForecastTableTests(unittest.TestCase):
                 for value in (61, 66, 71):
                     label = next(c for c in text.call_args_list if c.args[1] == f"{value}°")
                     self.assertEqual(label.args[3], ws.GOLD)
+
+    def test_temperature_labels_and_legend_do_not_overlap(self):
+        ws.pygame.font.init()
+        font_path = os.path.join(os.path.dirname(ws.__file__), "assets", "LiberationSans-Regular.ttf")
+        times = [f"2026-12-04T{hour:02}:00" for hour in range(8, 16)]
+        forecasts = (
+            ([60] * 8, [60] * 8),
+            ([-100, -90, -70, -30, 0, 40, 80, 100], [-99, -91, -68, -32, 1, 38, 82, 99]),
+            ([30, 35, 40, 45, 50, 55, 60, 65], [65, 60, 55, 50, 45, 40, 35, 30]),
+        )
+        for scale in (0.5, 1, 1.5, 2):
+            screen = ws._RenderSurface(
+                ws.pygame.Surface((round(600 * scale), round(500 * scale))), (600, 500)
+            )
+            fonts = {"tiny": ws._RenderFont(font_path, 20, scale),
+                     "chart_label": ws._RenderFont(font_path, 18, scale)}
+            for height in (150, 200, 400):
+                for om, nws in forecasts:
+                    for show_alt in (False, True):
+                        with (
+                            self.subTest(scale=scale, height=height, om=om, show_alt=show_alt),
+                            patch.dict(ws.FEATURES, {"ALT_PREDICTIONS": show_alt}),
+                            patch.object(ws, "_hourly_series", side_effect=[(times, om), (times, nws)]),
+                            patch.object(ws, "draw_text", wraps=ws.draw_text) as text,
+                        ):
+                            ws.draw_hourly_widget(screen, ws.AppState(), fonts, 80, 40, h=height)
+                        value_rects, other_rects = [], []
+                        for call in text.call_args_list:
+                            _, label, font, color, x, y = call.args
+                            image = font.render(label, True, color)
+                            logical = image.get_rect(**{call.kwargs.get("anchor", "topleft"): (x, y)})
+                            rect = ws.pygame.Rect(screen.point(logical.topleft), image.surface.get_size())
+                            (value_rects if label.endswith("°") else other_rects).append(rect)
+                        self.assertEqual(len(value_rects), 16 if show_alt else 8)
+                        for i, rect in enumerate(value_rects):
+                            self.assertGreaterEqual(rect.left, screen.point((82, 0))[0])
+                            self.assertLessEqual(rect.right, screen.point((518, 0))[0])
+                            self.assertGreaterEqual(rect.top, screen.point((0, 72))[1])
+                            self.assertLessEqual(rect.bottom, screen.point((0, 40 + height - 22))[1])
+                            self.assertFalse(any(rect.colliderect(other) for other in value_rects[i + 1:] + other_rects))
+                        legend = [call for call in text.call_args_list if call.args[1] in ("Open-Meteo", "NWS")]
+                        self.assertEqual(len(legend), 2 if show_alt else 0)
+                        if show_alt:
+                            title_rects = other_rects[:1] + other_rects[-2:]
+                            self.assertFalse(any(a.colliderect(b) for i, a in enumerate(title_rects)
+                                                 for b in title_rects[i + 1:]))
 
     def test_rain_widget_draws_bars_again(self):
         ws.pygame.font.init()
@@ -1791,7 +1850,7 @@ class ForecastTableTests(unittest.TestCase):
                 ws.pygame.Surface((round(600 * scale), round(500 * scale))), (600, 500)
             )
             fonts = {"tiny": ws._RenderFont(font_path, 20, scale),
-                     "rain_label": ws._RenderFont(font_path, 18, scale)}
+                     "chart_label": ws._RenderFont(font_path, 18, scale)}
             for height in (150, 200, 400):
                 for om, nws in forecasts:
                     with (
@@ -1823,7 +1882,7 @@ class ForecastTableTests(unittest.TestCase):
                 surface = ws.pygame.Surface((600 * scale, 300 * scale))
                 screen = ws._RenderSurface(surface, (600, 300))
                 fonts = {"tiny": ws._RenderFont(font_path, 20, scale),
-                         "rain_label": ws._RenderFont(font_path, 18, scale)}
+                         "chart_label": ws._RenderFont(font_path, 18, scale)}
                 with (
                     patch.dict(ws.FEATURES, {"ALT_PREDICTIONS": True}),
                     patch.object(ws, "_hourly_series", side_effect=[(times, [1] * 8), (times, [1] * 8)]),
