@@ -314,13 +314,17 @@ class DayNightRenderingTests(unittest.TestCase):
             state.update_global_map()
             self.assertEqual(len(state.global_map_tiles), 4)
             self.assertEqual(len(state.global_map_label_tiles), 4)
+            self.assertTrue(state._global_map_complete)
             self.assertTrue(state.screen_dirty)
             self.assertEqual(sum("/tile/1/" in c.args[0] for c in fetch.call_args_list), 8)
             fetch.reset_mock()
-            state.update_global_map()
-            self.assertFalse(any("/tile/1/" in c.args[0] for c in fetch.call_args_list))
-            with patch.object(ws.os.path, "exists", return_value=False), patch.object(ws, "safe_fetch", return_value=None):
+            cached_state = ws.AppState()
+            cached_state.update_global_map()
+            self.assertTrue(cached_state._global_map_complete)
+            fetch.assert_not_called()
+            with patch("builtins.open", side_effect=AssertionError("cache checked again")):
                 state.update_global_map()
+                cached_state.update_global_map()
             self.assertEqual(len(state.global_map_tiles), 4)
             self.assertEqual(len(state.global_map_label_tiles), 4)
             fetch.reset_mock()
@@ -339,11 +343,62 @@ class DayNightRenderingTests(unittest.TestCase):
             state.update_global_map()
             self.assertFalse(state.global_map_tiles)
             self.assertFalse(state.global_map_label_tiles)
+            self.assertFalse(state._global_map_complete)
             self.assertEqual(list(pathlib.Path(directory).iterdir()), [])
+
+    def test_global_tiles_retry_only_missing_tiles_until_complete(self):
+        state = ws.AppState()
+        tile = ws.pygame.Surface((256, 256))
+        data = io.BytesIO()
+        ws.pygame.image.save(tile, data, "tile.png")
+        missing = "World_Imagery/MapServer/tile/1/1/1"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(ws, "TILE_CACHE_DIR", directory),
+            patch.dict(ws.FEATURES, {"GLOBAL_DAY_NIGHT": True}),
+            patch.object(ws, "safe_fetch", side_effect=lambda url, **kwargs: None if missing in url else data.getvalue()) as fetch,
+        ):
+            state.update_global_map()
+            self.assertFalse(state._global_map_complete)
+            self.assertEqual((len(state.global_map_tiles), len(state.global_map_label_tiles)), (3, 4))
+            fetch.reset_mock()
+            fetch.side_effect = lambda url, **kwargs: data.getvalue()
+            state.update_global_map()
+            self.assertTrue(state._global_map_complete)
+            self.assertEqual(fetch.call_count, 1)
+            self.assertIn(missing, fetch.call_args.args[0])
+
+    def test_corrupt_global_tile_is_retried(self):
+        state = ws.AppState()
+        tile = ws.pygame.Surface((256, 256))
+        data = io.BytesIO()
+        ws.pygame.image.save(tile, data, "tile.png")
+        invalid = b"\x89PNG\r\n\x1a\ntruncated"
+        url = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/1/0/0"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(ws, "TILE_CACHE_DIR", directory),
+            patch.dict(ws.FEATURES, {"GLOBAL_DAY_NIGHT": True}),
+            patch.object(ws, "safe_fetch", side_effect=lambda requested, **kwargs: invalid if requested == url else data.getvalue()) as fetch,
+        ):
+            path = pathlib.Path(directory) / (ws.hashlib.md5(url.encode()).hexdigest() + ".png")
+            path.write_bytes(invalid)
+            state.update_global_map()
+            self.assertFalse(state._global_map_complete)
+            self.assertNotIn((0, 0), state.global_map_tiles)
+            fetch.reset_mock()
+            fetch.side_effect = lambda requested, **kwargs: data.getvalue()
+            state.update_global_map()
+            self.assertTrue(state._global_map_complete)
+            fetch.assert_called_once()
+            self.assertEqual(path.read_bytes(), data.getvalue())
 
     def test_global_tile_cache_read_error_falls_back_to_download(self):
         state = ws.AppState()
         real_open = open
+        tile = ws.pygame.Surface((256, 256))
+        data = io.BytesIO()
+        ws.pygame.image.save(tile, data, "tile.png")
 
         def open_file(path, mode):
             if mode == "rb":
@@ -356,7 +411,7 @@ class DayNightRenderingTests(unittest.TestCase):
             patch.dict(ws.FEATURES, {"GLOBAL_DAY_NIGHT": True}),
             patch.object(ws.os.path, "exists", return_value=True),
             patch("builtins.open", side_effect=open_file),
-            patch.object(ws, "safe_fetch", return_value=b"\x89PNG\r\n\x1a\nimage"),
+            patch.object(ws, "safe_fetch", return_value=data.getvalue()),
         ):
             state.update_global_map()
             self.assertEqual(len(state.global_map_tiles), 4)
@@ -855,6 +910,38 @@ class ScreenInvalidationTests(unittest.TestCase):
                 ws.main()
             sources = [c.kwargs["args"][1] for c in threads.call_args_list if c.kwargs.get("args")]
             self.assertEqual("GLOBAL_MAP" in sources, enabled)
+
+    def test_world_map_retries_every_30_seconds_until_complete(self):
+        for completion_attempt in (1, 3):
+            now = [100]
+            times = iter((129, 130, 159, 160, 190, 220))
+            attempts = []
+
+            def thread(*, target, daemon, args=()):
+                worker = MagicMock()
+                if len(args) >= 2 and args[1] == "GLOBAL_MAP":
+                    state = args[0]
+                    def start():
+                        attempts.append(now[0])
+                        state._global_map_complete = len(attempts) == completion_attempt
+                    worker.start.side_effect = start
+                return worker
+
+            with (
+                self.subTest(completion_attempt=completion_attempt),
+                patch.dict(os.environ, {"SDL_VIDEODRIVER": "dummy"}),
+                patch.dict(ws.FEATURES, {key: key == "GLOBAL_DAY_NIGHT" for key in ws.FEATURES}),
+                patch.object(ws, "_fullscreen_size", return_value=(1920, 1080)),
+                patch.object(ws.threading, "Thread", side_effect=thread),
+                patch.object(ws.time, "time", side_effect=lambda: now[0]),
+                patch.object(ws.pygame.event, "get", side_effect=[[]] * 6 + [[ws.pygame.event.Event(ws.pygame.QUIT)]]),
+                patch.object(ws.pygame.time, "Clock") as clock,
+                patch.object(ws, "draw_screen"),
+                self.assertRaises(SystemExit),
+            ):
+                clock.return_value.tick.side_effect = lambda _: now.__setitem__(0, next(times))
+                ws.main()
+            self.assertEqual(attempts, [100, 130, 160][:completion_attempt])
 
     def test_redraw_is_skipped_until_state_or_display_time_changes(self):
         state = ws.AppState()

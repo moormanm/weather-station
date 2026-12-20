@@ -787,6 +787,7 @@ class AppState:
         self.radar_tiles = {}
         self.global_map_tiles = {}
         self.global_map_label_tiles = {}
+        self._global_map_complete = False
         self.last_weather_upd = 0
         self.last_map_upd = 0
         self.last_global_map_upd = 0
@@ -1148,7 +1149,7 @@ class AppState:
             self.screen_dirty = True
 
     def update_global_map(self):
-        if not FEATURES["GLOBAL_DAY_NIGHT"] or self._global_map_running:
+        if not FEATURES["GLOBAL_DAY_NIGHT"] or self._global_map_running or self._global_map_complete:
             return
         self._global_map_running = True
         try:
@@ -1157,6 +1158,15 @@ class AppState:
             self._global_map_running = False
 
     def _do_update_global_map(self):
+        def valid_tile(data):
+            if not isinstance(data, bytes) or not data.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")):
+                return False
+            try:
+                pygame.image.load(io.BytesIO(data))
+                return True
+            except (pygame.error, OSError, ValueError):
+                return False
+
         with self.lock:
             global_tiles = self.global_map_tiles.copy()
             global_labels = self.global_map_label_tiles.copy()
@@ -1167,6 +1177,8 @@ class AppState:
                     ("World_Imagery", global_tiles),
                     ("Reference/World_Boundaries_and_Places", global_labels),
                 ):
+                    if (gx, gy) in tiles:
+                        continue
                     url = f"https://server.arcgisonline.com/ArcGIS/rest/services/{service}/MapServer/tile/1/{gy}/{gx}"
                     fname = os.path.join(TILE_CACHE_DIR, hashlib.md5(url.encode()).hexdigest() + ".png")
                     data = None
@@ -1176,11 +1188,11 @@ class AppState:
                                 data = f.read()
                     except OSError:
                         pass
-                    if data and not data.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")):
+                    if not valid_tile(data):
                         data = None
                     if not data:
                         fetched = safe_fetch(url, timeout=8)
-                        if isinstance(fetched, bytes) and fetched.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")):
+                        if valid_tile(fetched):
                             data = fetched
                             try:
                                 with open(fname, "wb") as f:
@@ -1192,6 +1204,10 @@ class AppState:
         with self.lock:
             self.global_map_tiles = global_tiles
             self.global_map_label_tiles = global_labels
+            self._global_map_complete = all(
+                (gx, gy) in global_tiles and (gx, gy) in global_labels
+                for gy in range(2) for gx in range(2)
+            )
             self.screen_dirty = True
 
     # ── Quotes ────────────────────────────────────────────────────────────────
@@ -2929,7 +2945,8 @@ def main():
         if now - state.last_map_upd > 60 and not state._map_running:
             state.last_map_upd = now
             _spawn("MAP", state.update_map)
-        if FEATURES["GLOBAL_DAY_NIGHT"] and now - state.last_global_map_upd > 60 and not state._global_map_running:
+        if (FEATURES["GLOBAL_DAY_NIGHT"] and not state._global_map_complete
+                and now - state.last_global_map_upd >= 30 and not state._global_map_running):
             state.last_global_map_upd = now
             _spawn("GLOBAL_MAP", state.update_global_map)
         if now - state.last_tide_upd > 300 and not state._tide_running and (FEATURES["OSV_TIDES"] or FEATURES["COORDINATE_TIDES"]):
