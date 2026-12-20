@@ -2654,8 +2654,11 @@ def draw_screen(screen, state, fonts, tick):
         sensor_enabled = FEATURES["LOCAL_SENSOR"]
         sensor = state.sensor_reading
         sensor_live = bool(sensor and 0 <= time.time() - sensor[0] <= SENSOR_STALE_SECONDS)
-        if sensor_enabled or has_current:
-            temp_str = (f"{round(sensor[1])}°" if sensor_live else "--°") if sensor_enabled else f"{round(cur['temperature_2m'])}°"
+        meteo_temp = (cur or {}).get("temperature_2m")
+        has_meteo_temp = (not isinstance(meteo_temp, bool) and isinstance(meteo_temp, (int, float))
+                          and math.isfinite(meteo_temp))
+        if sensor_enabled or has_current or has_meteo_temp:
+            temp_str = f"{round(meteo_temp)}°" if has_meteo_temp else "--°"
             temp_font = fonts.get("current", fonts["huge"])
             temp_surf = temp_font.render(temp_str, True, TEXT_BRIGHT)
             screen.blit(temp_surf, (60, 100))

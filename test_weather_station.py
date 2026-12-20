@@ -1617,7 +1617,7 @@ class CurrentTemperatureTests(unittest.TestCase):
         ):
             with self.assertRaises(StopDrawing):
                 ws.draw_screen(screen, state, fonts, 0)
-            self.assertEqual(fonts["huge"].render.call_args.args[0], "68°")
+            self.assertEqual(fonts["huge"].render.call_args.args[0], "65°")
             labels = [c.args[1] for c in text.call_args_list]
             for source, temp, humidity, color, y in (
                 ("Live", "68°", "54%", ws.ACCENT, 254),
@@ -1669,6 +1669,37 @@ class CurrentTemperatureTests(unittest.TestCase):
         self.assertEqual(clock.args[4:], (1880, 40))
         self.assertEqual(clock.kwargs, {"anchor": "topright"})
         self.assertEqual(icon.call_args.args[3], 180)
+
+    def test_large_temperature_uses_open_meteo_with_or_without_sensor(self):
+        state = ws.AppState()
+        state.obs_temp_f = 90
+        screen = MagicMock()
+        screen.get_size.return_value = (1920, 1080)
+        fonts = {key: MagicMock() for key in ("medium", "large", "small", "huge", "tiny")}
+        cases = (
+            (True, (1000, 68, 54), {"temperature_2m": 65.2, "weather_code": 0}, "65°"),
+            (True, (0, 68, 54), {"temperature_2m": 65.2, "weather_code": 0}, "65°"),
+            (False, None, {"temperature_2m": 65.2}, "65°"),
+            (True, (1000, 68, 54), {"temperature_2m": None, "weather_code": 0}, "--°"),
+            (True, (1000, 68, 54), {"temperature_2m": float("nan"), "weather_code": 0}, "--°"),
+            (True, (1000, 68, 54), None, "--°"),
+        )
+        for enabled, sensor, current, expected in cases:
+            with self.subTest(enabled=enabled, current=current, sensor=sensor):
+                state.sensor_reading = sensor
+                state.weather = {"current": current} if current else None
+                fonts["huge"].render.reset_mock()
+                with (
+                    patch.dict(ws.FEATURES, {"LOCAL_SENSOR": enabled}),
+                    patch.object(ws.time, "time", return_value=1000),
+                    patch.object(ws, "draw_text"),
+                    patch.object(ws, "draw_weather_icon"),
+                    patch.object(ws._Draw, "rect"),
+                    patch.object(ws, "draw_map", side_effect=RuntimeError("stop")),
+                    self.assertRaisesRegex(RuntimeError, "stop"),
+                ):
+                    ws.draw_screen(screen, state, fonts, 0)
+                self.assertEqual(fonts["huge"].render.call_args.args[0], expected)
 
     def test_left_widgets_use_the_space_below_the_raised_temperature(self):
         state = ws.AppState()
@@ -2182,7 +2213,7 @@ class LiveSensorTests(unittest.TestCase):
         ):
             with self.assertRaises(StopDrawing):
                 ws.draw_screen(screen, state, fonts, 0)
-            self.assertEqual(fonts["huge"].render.call_args.args[0], "68°")
+            self.assertEqual(fonts["huge"].render.call_args.args[0], "--°")
             text.assert_any_call(screen, "68°", fonts["tiny"], ws.ACCENT, 235, 254, anchor="topright")
             text.assert_any_call(screen, "|  Humidity 54%", fonts["tiny"], ws.ACCENT, 246, 254)
             now.return_value += ws.SENSOR_STALE_SECONDS + 1
