@@ -241,7 +241,7 @@ class DayNightRenderingTests(unittest.TestCase):
                     screen = ws._RenderSurface(surface, (700, 300))
                     font = ws._RenderFont(None, 20, screen.scale)
                     ws.draw_global_day_night_widget(screen, state, {"tiny": font}, 80, 40, 520, 214)
-                    for point, tint in (((411, 223), (255, 248, 225, 42)), ((411, 91), (8, 14, 30, 80))):
+                    for point, tint in (((411, 223), (255, 248, 225, 42)), ((411, 70), (8, 14, 30, 80))):
                         reference = ws.pygame.Surface((1, 1))
                         reference.fill((65, 115, 180))
                         overlay = ws.pygame.Surface((1, 1), ws.pygame.SRCALPHA)
@@ -249,6 +249,7 @@ class DayNightRenderingTests(unittest.TestCase):
                         reference.blit(overlay, (0, 0))
                         for actual, expected in zip(surface.get_at(screen.point(point))[:3], reference.get_at((0, 0))[:3]):
                             self.assertLessEqual(abs(actual - expected), 5)
+                    self.assertNotEqual(surface.get_at(screen.point((90, 52)))[:3], ws.PANEL)
                     self.assertEqual(surface.get_at(screen.point((30, 30)))[:3], (7, 9, 11))
 
     def test_global_map_renders_with_cocoa_surface_format(self):
@@ -259,7 +260,7 @@ class DayNightRenderingTests(unittest.TestCase):
         ws.pygame.image.save(tile, data, "tile.png")
         state.global_map_tiles = {(x, y): data.getvalue() for x in range(2) for y in range(2)}
         real_surface = ws.pygame.Surface
-        screen = real_surface((520, 226))
+        screen = real_surface((520, 266))
         font = ws.pygame.font.Font(None, 20)
 
         def cocoa_surface(size, flags=0, *args, **kwargs):
@@ -273,7 +274,7 @@ class DayNightRenderingTests(unittest.TestCase):
             patch.object(ws, "LONGITUDE", 0),
             patch.object(ws, "LATITUDE", 0),
         ):
-            ws.draw_global_day_night_widget(screen, state, {"tiny": font}, 0, 0, 520, 226)
+            ws.draw_global_day_night_widget(screen, state, {"tiny": font}, 0, 0, 520, 266)
         reference = real_surface((1, 1))
         reference.fill((65, 115, 180))
         tint = real_surface((1, 1), ws.pygame.SRCALPHA)
@@ -474,7 +475,7 @@ class DayNightRenderingTests(unittest.TestCase):
                             (math.copysign(89.167 - abs(sun_lat), sun_lat), -150))
                 for lat, lon in tangents:
                     with self.subTest(sun_lat=sun_lat, latitude=lat):
-                        tangent_y = 28 + round((row(lat) - top) / (bottom - top) * 180)
+                        tangent_y = 6 + round((row(lat) - top) / (bottom - top) * 202)
                         tangent_x = 6 + round((0.5 + lon / 360) * 508)
                         colors = {surface.get_at((x, y))[:3]
                                   for x in range(tangent_x - 2, tangent_x + 3)
@@ -508,7 +509,7 @@ class DayNightRenderingTests(unittest.TestCase):
                 self.assertLess(red, 180)
         top = round((1 - math.asinh(math.tan(math.radians(75))) / math.pi) * 256)
         bottom = round((1 - math.asinh(math.tan(math.radians(-71))) / math.pi) * 256)
-        equator_y = 28 + (256 - top) * 180 / (bottom - top)
+        equator_y = 6 + (256 - top) * 202 / (bottom - top)
         gold_segments = [c.args for c in line.call_args_list if c.args[1] == (255, 205, 90)]
         for lon in (-90.833, 90.833):
             x = 6 + (lon + 180) / 360 * map_w
@@ -586,7 +587,7 @@ class DayNightRenderingTests(unittest.TestCase):
         self.assertLess(surface.get_at((0, 128)).r, 180)
         self.assertLess(surface.get_at((255, 128)).r, 180)
 
-    def test_global_widget_fits_below_full_height_forecast(self):
+    def test_global_widget_fits_below_forecast(self):
         screen = ws.pygame.Surface((1920, 1080))
         fonts = {key: ws.pygame.font.Font(None, 20)
                  for key in ("huge", "large", "medium", "small", "tiny")}
@@ -608,12 +609,59 @@ class DayNightRenderingTests(unittest.TestCase):
             ):
                 ws.draw_screen(screen, state, fonts, 0)
             rectangles = [call.args[2] for call in rect.call_args_list]
-            self.assertIn((1360, 140, 520, 634), rectangles)
+            self.assertIn((1360, 140, 520, 594), rectangles)
             if enabled:
-                widget.assert_called_once_with(screen, state, fonts, 1360, 786, w=520, h=226)
-                self.assertLessEqual(786 + 226, ws.SCREEN_H - 68)
+                widget.assert_called_once_with(screen, state, fonts, 1360, 746, w=520, h=266)
+                self.assertLessEqual(746 + 266, ws.SCREEN_H - 68)
             else:
                 widget.assert_not_called()
+
+    def test_compact_forecast_keeps_descriptions_on_one_line(self):
+        font_path = os.path.join(os.path.dirname(ws.__file__), "assets", "LiberationSans-Regular.ttf")
+        for scale in (0.5, 1, 2):
+            with self.subTest(scale=scale):
+                screen = ws._RenderSurface(
+                    ws.pygame.Surface((round(1920 * scale), round(1080 * scale))), (1920, 1080)
+                )
+                fonts = {key: ws._RenderFont(font_path, size, scale) for key, size in (
+                    ("huge", 160), ("large", 65), ("medium", 40), ("small", 30),
+                    ("tiny", 20), ("sensor", 12), ("table", 22), ("table_compact", 17),
+                )}
+                state = ws.AppState()
+                state.motd_last_cycle = ws.time.time()
+                state.weather = {"daily": {
+                    "time": [f"2026-12-{day:02}" for day in range(1, 11)],
+                    "weather_code": [86] * 10,
+                    "temperature_2m_max": [-100] * 10,
+                    "temperature_2m_min": [-110] * 10,
+                    "precipitation_sum": [0] * 10,
+                }}
+                with (
+                    patch.dict(ws.FEATURES, {key: key == "GLOBAL_DAY_NIGHT" for key in ws.FEATURES}),
+                    patch.object(ws, "draw_map"),
+                    patch.object(ws, "draw_wind_widget"),
+                    patch.object(ws, "draw_global_day_night_widget"),
+                    patch.object(ws, "draw_text", wraps=ws.draw_text) as text,
+                ):
+                    ws.draw_screen(screen, state, fonts, 0)
+                lines = [call for call in text.call_args_list if call.args[1] == "Heavy snow showers"]
+                highs = [call for call in text.call_args_list if call.args[1] == "-100°"]
+                self.assertEqual(len(lines), 10)
+                self.assertEqual(len(highs), 10)
+                for i, call in enumerate(lines):
+                    _, label, font, color, x, y = call.args
+                    self.assertIs(font, fonts["table_compact"])
+                    image = font.render(label, True, color)
+                    logical_rect = image.get_rect(midleft=(x, y))
+                    top = screen.point(logical_rect.topleft)[1]
+                    row_y = 140 + 34 + i * 56
+                    self.assertGreaterEqual(top, screen.point((0, row_y))[1])
+                    self.assertLessEqual(top + image.surface.get_height(), screen.point((0, row_y + 56))[1])
+                    high = highs[i]
+                    high_image = high.args[2].render(high.args[1], True, high.args[3])
+                    high_rect = high_image.get_rect(midright=(high.args[4], high.args[5]))
+                    right = screen.point(logical_rect.topleft)[0] + image.surface.get_width()
+                    self.assertLessEqual(right, screen.point(high_rect.topleft)[0])
 
 
 class DisplayScalingTests(unittest.TestCase):

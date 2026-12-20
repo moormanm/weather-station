@@ -2030,10 +2030,9 @@ def draw_global_day_night_widget(screen, state, fonts, x, y, w=440, h=260):
     """Draw a global day/night display."""
     ws = _render_child(screen, (w, h))
     _Draw.rect(ws, PANEL, (0, 0, w, h), border_radius=10)
-    draw_text(ws, "World Day / Night", fonts.get("global_day_night", fonts["tiny"]), TEXT_DIM, 10, 4)
 
-    map_x, map_y = 6, 28
-    map_w, map_h = w - 12, h - 34
+    map_x, map_y = 6, 6
+    map_w, map_h = w - 12, h - 12
     def mercator_row(lat):
         latr = math.radians(lat)
         ynorm = (1.0 - math.log(math.tan(latr) + 1 / math.cos(latr)) / math.pi) / 2.0
@@ -2708,7 +2707,7 @@ def draw_screen(screen, state, fonts, tick):
 
         # 10-Day Forecast
         forecast_x, forecast_y = W - 560, 140
-        row_h = 60
+        row_h = 56
         table_font = fonts.get("table", fonts["tiny"])
         _Draw.rect(screen, PANEL, (forecast_x, forecast_y, 520, 34 + 10 * row_h), border_radius=15)
         for label, dx in (("Day", 12), ("Weather", 140)):
@@ -2738,10 +2737,8 @@ def draw_screen(screen, state, fonts, tick):
             draw_text(screen, dt.strftime("%a").upper(), table_font, TEXT_BRIGHT, forecast_x + 12, cy - 9, anchor="midleft")
             draw_text(screen, dt.strftime("%b ") + str(dt.day), fonts.get("sensor", fonts["tiny"]),
                       TEXT_DIM, forecast_x + 12, cy + 12, anchor="midleft")
-            desc_lines = desc.rsplit(" ", 1) if len(desc) > 16 and " " in desc else [desc]
-            for line, text in enumerate(desc_lines):
-                text_y = cy + (line - (len(desc_lines) - 1) / 2) * 26
-                draw_text(screen, text, table_font, ACCENT, forecast_x + 140, text_y, anchor="midleft")
+            desc_font = fonts.get("table_compact", table_font) if len(desc) > 16 else table_font
+            draw_text(screen, desc, desc_font, ACCENT, forecast_x + 140, cy, anchor="midleft")
             draw_text(screen, hi, table_font, TEXT_BRIGHT, forecast_x + 370, cy, anchor="midright")
             draw_text(screen, lo, table_font, TEXT_DIM, forecast_x + 437, cy, anchor="midright")
             draw_text(screen, rain, table_font, RAIN if row_has_daily and precip_in > 0.01 else TEXT_DIM,
@@ -2750,7 +2747,7 @@ def draw_screen(screen, state, fonts, tick):
         if FEATURES["GLOBAL_DAY_NIGHT"]:
             global_y = forecast_y + 34 + 10 * row_h + 12
             draw_global_day_night_widget(
-                screen, state, fonts, forecast_x, global_y, w=520, h=226,
+                screen, state, fonts, forecast_x, global_y, w=520, h=266,
             )
 
         # Left-column dynamic layout — positions and heights computed by _left_column_layout()
@@ -2885,9 +2882,9 @@ def main():
         "tiny":   _RenderFont(regular_font_path, 20, screen.scale),
         "rain_label": _RenderFont(regular_font_path, 18, screen.scale),
         "pressure_label": _RenderFont(regular_font_path, 18, screen.scale),
-        "global_day_night": _RenderFont(pygame.font.match_font("dejavusans"), 20, screen.scale),
         "sensor": _RenderFont(regular_font_path, 12, screen.scale),
         "table":  _RenderFont(regular_font_path, 22, screen.scale),
+        "table_compact": _RenderFont(regular_font_path, 17, screen.scale),
     }
 
     state = AppState()
