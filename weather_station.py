@@ -1595,39 +1595,53 @@ def draw_day_night_overlay(tile_surf, map_world_x, map_world_y, n, size=768):
         scale = 1
         world_w = n * 256.0
 
-    now = datetime.utcnow()
-    cache_key = (int(now.timestamp() // 300), round(map_world_x, 2),
-                 round(map_world_y, 2), size)
+    now = time.time()
+    cache_key = (round(map_world_x, 2), round(map_world_y, 2), world_w, size)
     cached = getattr(draw_day_night_overlay, "_cache", None)
-    if cached and cached[0] == cache_key:
+    if cached and cached[0] == cache_key and cached[3] == int(now // (5 if cached[2] else 30)):
         surface.blit(cached[1], (0, 0))
         return
 
-    sun_lat, sun_lon = _sun_subpoint_utc(now)
+    sun_lat, sun_lon = _sun_subpoint_utc(datetime.utcnow())
     decl = math.radians(sun_lat)
-    shade = pygame.Surface((size, size), pygame.SRCALPHA)
-    shade.fill((255, 248, 225, 38))
-    step = max(3, round(12 * scale))
+    shade_size = max(1, (size + 1) // 2)
+    shade = pygame.Surface((shade_size, shade_size), pygame.SRCALPHA)
+    shade.fill((8, 14, 30, 80))
+    world_left = map_world_x - size / 2.0
+    sun_x = (sun_lon + 180.0) / 360.0 * world_w
+    has_day = has_night = False
 
-    for yy in range(0, size, step):
-        world_y = map_world_y - size / 2.0 + yy + step / 2.0
+    for yy in range(shade_size):
+        world_y = map_world_y - size / 2.0 + (yy + 0.5) * size / shade_size
         merc_y = max(0.0, min(world_w, world_y))
         ynorm = 1.0 - 2.0 * merc_y / world_w
-        lat = math.degrees(math.atan(math.sinh(math.pi * ynorm)))
-        latr = math.radians(lat)
-        for xx in range(0, size, step):
-            world_x = map_world_x - size / 2.0 + xx + step / 2.0
-            lon = ((world_x % world_w) / world_w) * 360.0 - 180.0
-            dlon = math.radians(lon - sun_lon)
-            illum = (
-                math.sin(latr) * math.sin(decl)
-                + math.cos(latr) * math.cos(decl) * math.cos(dlon)
-            )
-            if illum < 0:
-                pygame.draw.rect(shade, (8, 14, 30, 80), (xx, yy, step, step))
+        lat = math.atan(math.sinh(math.pi * ynorm))
+        threshold = -math.tan(lat) * math.tan(decl)
+        if threshold >= 1:
+            has_night = True
+            continue
+        if threshold <= -1:
+            has_day = True
+            pygame.draw.line(shade, (255, 248, 225, 38), (0, yy), (shade_size - 1, yy))
+            continue
+        half_day = math.acos(threshold) / (2 * math.pi) * world_w
+        first = math.floor((world_left - sun_x - half_day) / world_w)
+        last = math.ceil((world_left + size - sun_x + half_day) / world_w)
+        day_pixels = 0
+        for wrap in range(first, last + 1):
+            center = sun_x + wrap * world_w
+            left = max(0, math.ceil((center - half_day - world_left) * shade_size / size - 0.5))
+            right = min(shade_size - 1, math.floor((center + half_day - world_left) * shade_size / size - 0.5))
+            if left <= right:
+                pygame.draw.line(shade, (255, 248, 225, 38), (left, yy), (right, yy))
+                day_pixels += right - left + 1
+        has_day |= day_pixels > 0
+        has_night |= day_pixels < shade_size
 
+    shade = pygame.transform.smoothscale(shade, (size, size))
     surface.blit(shade, (0, 0))
-    draw_day_night_overlay._cache = (cache_key, shade)
+    boundary_visible = has_day and has_night
+    draw_day_night_overlay._cache = (cache_key, shade, boundary_visible, int(now // (5 if boundary_visible else 30)))
 
 
 def draw_map(screen, state, fonts, mx, my, mw, mh):
@@ -2797,14 +2811,14 @@ def _fullscreen_size():
         core.CGDisplayModeRelease(mode)
 
 
-def _screen_redraw_due(state, now, minute_key, last_minute_key, last_bootstrap_loading):
+def _screen_redraw_due(state, now, time_key, last_time_key, last_bootstrap_loading):
     with state.lock:
         bootstrap_loading = (
             not state.weather_loaded_once and now - state.started_at < 90
         )
         redraw = (
             state.screen_dirty
-            or minute_key != last_minute_key
+            or time_key != last_time_key
             or bootstrap_loading != last_bootstrap_loading
             or now - state.motd_last_cycle > 30
         )
@@ -2879,7 +2893,7 @@ def main():
     if FEATURES["POTOMAC"]:   _spawn_delayed(7, "POTOMAC", state.update_potomac)
 
     clock, tick = pygame.time.Clock(), 0
-    last_minute_key = None
+    last_time_key = None
     last_bootstrap_loading = None
     while True:
         for e in pygame.event.get():
@@ -2916,14 +2930,17 @@ def main():
             state.last_sensor_upd = sensor_now
             _spawn("SENSOR", state.update_sensor)
 
-        minute_key = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
+        local_shade = getattr(draw_day_night_overlay, "_cache", None)
+        boundary_visible = FEATURES["LOCAL_DAY_NIGHT"] and local_shade and local_shade[2]
+        redraw_interval = 5 if boundary_visible else 30 if FEATURES["LOCAL_DAY_NIGHT"] or FEATURES["GLOBAL_DAY_NIGHT"] else 60
+        time_key = (redraw_interval, int(now // redraw_interval))
         redraw, bootstrap_loading = _screen_redraw_due(
-            state, now, minute_key, last_minute_key, last_bootstrap_loading
+            state, now, time_key, last_time_key, last_bootstrap_loading
         )
         if redraw:
             draw_screen(screen, state, fonts, tick)
             pygame.display.flip()
-            last_minute_key = minute_key
+            last_time_key = time_key
             last_bootstrap_loading = bootstrap_loading
         clock.tick(1)
         tick += 1
